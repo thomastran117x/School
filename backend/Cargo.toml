@@ -10,8 +10,11 @@ license = "MIT"
 
 [workspace.dependencies]
 anyhow = "1.0"
+# Argon2id password hashing (RustCrypto); the 0.5 line pairs with rand_core 0.6 used by `rand`.
+argon2 = { version = "0.5", features = ["std"] }
 async-trait = "0.1"
 axum = "0.8"
+axum-extra = { version = "0.12", default-features = false, features = ["cookie"] }
 base64 = "0.22"
 dotenvy = "0.15"
 ed25519-dalek = { version = "2.1", features = ["pkcs8"] }

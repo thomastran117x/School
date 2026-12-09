@@ -21,7 +21,10 @@ use std::sync::Arc;
 
 use anyhow::Context;
 use features::{
-    auth::{access_token::AccessTokenService, refresh_store::RedisRefreshSessionStore},
+    auth::{
+        access_token::AccessTokenService, identity::MySqlIdentityStore, password::PasswordHashing,
+        refresh_store::RedisRefreshSessionStore, service::DefaultAuthService,
+    },
     courses::cache::CourseCache,
     health::DatastoreHealthService,
 };
@@ -51,6 +54,8 @@ async fn main() -> anyhow::Result<()> {
         ttl_seconds = access_tokens.token_ttl().as_secs(),
         "access token service ready"
     );
+    let identities = Arc::new(MySqlIdentityStore::new(database.clone()));
+    let auth = Arc::new(DefaultAuthService::new(identities, PasswordHashing::new()));
     let course_cache = Arc::new(CourseCache::new(
         redis.clone(),
         settings.course_cache.clone(),
@@ -78,6 +83,7 @@ async fn main() -> anyhow::Result<()> {
         health,
         refresh_sessions,
         access_tokens,
+        auth,
         course_cache,
         metrics: metrics.clone(),
         rate_limiter,

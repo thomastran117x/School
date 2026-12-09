@@ -325,7 +325,7 @@ mod tests {
         use super::super::*;
         use crate::{
             config::{DatabaseSettings, DatabaseTlsMode},
-            features::auth::identity::NewStudentAccount,
+            features::auth::identity::{EmailAddress, NewStudentAccount},
             infrastructure::DatabaseClient,
         };
 
@@ -362,8 +362,8 @@ mod tests {
 
         async fn new_user(client: &DatabaseClient) -> Uuid {
             let email = format!("member-{}@example.com", Uuid::now_v7().simple());
-            let user = NewStudentAccount::new(email.clone(), email, "Member".to_owned())
-                .into_active_model();
+            let email = EmailAddress::parse(&email).expect("generated email is valid");
+            let user = NewStudentAccount::new(&email, "Member".to_owned()).into_active_model();
             run(client, |db| {
                 Box::pin(async move { user.insert(db).await.map(|user| user.id) })
             })

@@ -67,6 +67,10 @@ pub enum AppError {
         /// How long the caller should wait before retrying.
         retry_after: Duration,
     },
+    /// A datastore the operation depends on is unavailable; the operation failed
+    /// closed and nothing about the dependency is disclosed.
+    #[error("dependency unavailable")]
+    DependencyUnavailable,
     /// An unexpected server-side failure. Only a static diagnostic is carried, so no
     /// runtime data (URLs, credentials, student data) can reach the logs or the client.
     #[error("internal server error: {0}")]
@@ -128,7 +132,9 @@ impl AppError {
             Self::Conflict(_) => StatusCode::CONFLICT,
             Self::PayloadTooLarge => StatusCode::PAYLOAD_TOO_LARGE,
             Self::TooManyRequests { .. } => StatusCode::TOO_MANY_REQUESTS,
-            Self::ServiceUnavailable { .. } => StatusCode::SERVICE_UNAVAILABLE,
+            Self::ServiceUnavailable { .. } | Self::DependencyUnavailable => {
+                StatusCode::SERVICE_UNAVAILABLE
+            }
             Self::Internal(_) => StatusCode::INTERNAL_SERVER_ERROR,
         }
     }
@@ -146,6 +152,7 @@ impl AppError {
             Self::PayloadTooLarge => "payload_too_large",
             Self::TooManyRequests { .. } => "rate_limited",
             Self::ServiceUnavailable { .. } => "rate_limit_unavailable",
+            Self::DependencyUnavailable => "service_unavailable",
             Self::Internal(_) => "internal_error",
         }
     }
@@ -161,7 +168,9 @@ impl AppError {
             Self::MethodNotAllowed => "method not allowed",
             Self::PayloadTooLarge => "request body is too large",
             Self::TooManyRequests { .. } => "too many requests; retry later",
-            Self::ServiceUnavailable { .. } => "service temporarily unavailable; retry later",
+            Self::ServiceUnavailable { .. } | Self::DependencyUnavailable => {
+                "service temporarily unavailable; retry later"
+            }
             Self::Internal(_) => "internal server error",
         }
     }
@@ -279,6 +288,11 @@ mod tests {
                 },
                 StatusCode::SERVICE_UNAVAILABLE,
                 "rate_limit_unavailable",
+            ),
+            (
+                AppError::DependencyUnavailable,
+                StatusCode::SERVICE_UNAVAILABLE,
+                "service_unavailable",
             ),
             (
                 AppError::internal("boom"),

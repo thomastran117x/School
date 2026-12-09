@@ -8,7 +8,10 @@ use std::fmt;
 use sea_orm::{ActiveValue::Set, DeriveValueType, entity::prelude::*};
 use thiserror::Error;
 
-use super::entities::{external_identity, local_credential, user};
+use super::{
+    email::EmailAddress,
+    entities::{external_identity, local_credential, user},
+};
 
 /// Maximum stored length of a password hash, matching `VARCHAR(255)`.
 const MAX_PASSWORD_HASH_LEN: usize = 255;
@@ -139,11 +142,14 @@ pub struct NewStudentAccount {
 }
 
 impl NewStudentAccount {
-    /// Creates a signup record from already validated and normalized input.
-    pub fn new(email: String, normalized_email: String, display_name: String) -> Self {
+    /// Creates a signup record from a validated address and display name.
+    ///
+    /// Taking an [`EmailAddress`] guarantees the stored canonical form is the
+    /// one every lookup uses.
+    pub fn new(email: &EmailAddress, display_name: String) -> Self {
         Self {
-            email,
-            normalized_email,
+            email: email.as_str().to_owned(),
+            normalized_email: email.normalized().to_owned(),
             display_name,
         }
     }
@@ -334,13 +340,10 @@ mod tests {
 
     #[test]
     fn student_signup_always_creates_an_unverified_student() {
-        let active = NewStudentAccount::new(
-            "Student@Example.com".to_owned(),
-            "student@example.com".to_owned(),
-            "Student".to_owned(),
-        )
-        .into_active_model();
+        let email = EmailAddress::parse("Student@Example.com").unwrap();
+        let active = NewStudentAccount::new(&email, "Student".to_owned()).into_active_model();
 
+        assert_eq!(active.email, Set(Some("Student@Example.com".to_owned())));
         assert_eq!(active.role, Set(Role::Student));
         assert_eq!(active.account_status, Set(AccountStatus::Unverified));
         assert_eq!(
