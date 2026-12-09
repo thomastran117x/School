@@ -2,37 +2,26 @@
 
 use axum::{
     Json,
-    extract::State,
     http::{HeaderValue, header},
     response::{IntoResponse, Response},
 };
 
 use super::models::CurrentUser;
-use crate::{
-    error::AppError, features::auth::access_token::AuthenticatedPrincipal, state::AppState,
-};
+use crate::features::auth::guard::ActiveAccount;
 
 /// `GET /api/users/me`: the caller's own profile.
 ///
-/// Returns `401` when the bearer token is missing, invalid or expired, and also
-/// when the account no longer exists or may not sign in (disabled, pending
-/// deletion, deleted), so a still-valid token cannot read a closed account.
-pub(super) async fn me(
-    State(state): State<AppState>,
-    principal: AuthenticatedPrincipal,
-) -> Result<Response, AppError> {
-    let account = state
-        .identities
-        .find_user(principal.user_id())
-        .await
-        .map_err(|_| AppError::DependencyUnavailable)?
-        .filter(|account| account.can_sign_in())
-        .ok_or(AppError::Unauthorized)?;
-    let mut response = Json(CurrentUser::from(account)).into_response();
+/// [`ActiveAccount`] re-reads the account, so this returns `401` when the
+/// bearer token is missing, invalid or expired, and also when the account no
+/// longer exists or may not sign in (disabled, pending deletion, deleted). A
+/// still-valid token cannot read a closed account. Role and verification come
+/// from MySQL, not from the token.
+pub(super) async fn me(account: ActiveAccount) -> Response {
+    let mut response = Json(CurrentUser::from(account.into_account())).into_response();
     response
         .headers_mut()
         .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
-    Ok(response)
+    response
 }
 
 #[cfg(test)]

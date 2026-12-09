@@ -134,6 +134,12 @@ impl FromRef<AppState> for Arc<Settings> {
     }
 }
 
+impl FromRef<AppState> for Arc<dyn IdentityStore> {
+    fn from_ref(state: &AppState) -> Self {
+        Arc::clone(&state.identities)
+    }
+}
+
 impl FromRef<AppState> for Arc<AccessTokenService> {
     fn from_ref(state: &AppState) -> Self {
         Arc::clone(&state.access_tokens)
