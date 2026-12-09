@@ -240,9 +240,14 @@ impl Default for CorsSettings {
             allowed_methods: ["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"]
                 .map(str::to_owned)
                 .to_vec(),
-            allowed_headers: ["authorization", "content-type", "x-request-id"]
-                .map(str::to_owned)
-                .to_vec(),
+            allowed_headers: [
+                "authorization",
+                "content-type",
+                "x-csrf-protection",
+                "x-request-id",
+            ]
+            .map(str::to_owned)
+            .to_vec(),
             allow_credentials: false,
             max_age: Duration::from_secs(600),
         }
@@ -250,12 +255,15 @@ impl Default for CorsSettings {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-/// Lifetime settings for the refresh-session store.
+/// Refresh-session lifetimes and refresh-cookie transport settings.
 pub struct AuthSettings {
     /// Lifetime of each individual refresh token.
     pub refresh_token_ttl: Duration,
     /// Absolute lifetime of a session family, regardless of how often it rotates.
     pub refresh_family_max_lifetime: Duration,
+    /// Whether the refresh cookie carries `Secure`. Only `APP_ENV=development`
+    /// may turn it off; browsers already treat `http://localhost` as secure.
+    pub refresh_cookie_secure: bool,
 }
 
 #[derive(Clone)]
@@ -622,6 +630,10 @@ impl Settings {
 
         let environment: Environment = parse(&get, "APP_ENV", "production")?;
         let jwt = jwt_settings(&get, environment)?;
+        let refresh_cookie_secure = parse_bool(&get, "AUTH_REFRESH_COOKIE_SECURE", "true")?;
+        if !refresh_cookie_secure && environment != Environment::Development {
+            return Err(ConfigError::InsecureRefreshCookieOutsideDevelopment);
+        }
 
         let settings = Self {
             server_host,
@@ -651,6 +663,7 @@ impl Settings {
             auth: AuthSettings {
                 refresh_token_ttl,
                 refresh_family_max_lifetime,
+                refresh_cookie_secure,
             },
             jwt,
             course_cache,
@@ -1189,6 +1202,9 @@ pub enum ConfigError {
         "the published development JWT key may only be used with APP_ENV=development; generate a new key"
     )]
     DevJwtKeyOutsideDevelopment,
+    /// `AUTH_REFRESH_COOKIE_SECURE=false` was configured outside development.
+    #[error("AUTH_REFRESH_COOKIE_SECURE may only be false with APP_ENV=development")]
+    InsecureRefreshCookieOutsideDevelopment,
     /// The refresh family lifetime was shorter than the refresh token lifetime.
     #[error("REFRESH_FAMILY_MAX_LIFETIME_SECONDS must be at least REFRESH_TOKEN_TTL_SECONDS")]
     InvalidAuthLifetimes,
@@ -1359,6 +1375,34 @@ mod tests {
             ]),
             Some(ConfigError::InvalidAuthLifetimes)
         );
+    }
+
+    #[test]
+    fn refresh_cookie_is_secure_unless_development_opts_out() {
+        let load = |extra: &[(&'static str, &'static str)]| {
+            let mut values = required_values();
+            values.extend_from_slice(extra);
+            settings(&values)
+        };
+
+        assert!(load(&[]).unwrap().auth.refresh_cookie_secure);
+        assert_eq!(
+            load(&[("AUTH_REFRESH_COOKIE_SECURE", "false")]).err(),
+            Some(ConfigError::InsecureRefreshCookieOutsideDevelopment)
+        );
+        assert_eq!(
+            load(&[("AUTH_REFRESH_COOKIE_SECURE", "maybe")]).err(),
+            Some(ConfigError::InvalidValue {
+                key: "AUTH_REFRESH_COOKIE_SECURE",
+                value: "maybe".to_owned()
+            })
+        );
+        let development = load(&[
+            ("APP_ENV", "development"),
+            ("AUTH_REFRESH_COOKIE_SECURE", "false"),
+        ])
+        .unwrap();
+        assert!(!development.auth.refresh_cookie_secure);
     }
 
     fn jwt_error(extra: &[(&str, &str)]) -> Option<ConfigError> {

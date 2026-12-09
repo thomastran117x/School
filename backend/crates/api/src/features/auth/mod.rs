@@ -1,24 +1,34 @@
 //! Authentication feature, mounted below `/api/auth`.
 //!
 //! - `POST /signup` registers an unverified student (AUTH-05).
+//! - `POST /login` exchanges email and password for an access token and a
+//!   refresh cookie (AUTH-02).
+//! - `POST /logout` revokes the cookie's refresh session (AUTH-02).
 //!
 //! Building blocks: the stateless JWT access-token service and its
 //! `AuthenticatedPrincipal` extractor (AUTH-06), the Redis refresh-session store
 //! (REDIS-02), the MySQL identity model and store (AUTH-01), and Argon2id
-//! password hashing. Every route is behind the fail-closed `auth_ip` rate limit;
-//! handlers taking an email also apply `auth_account`.
+//! password hashing.
+//!
+//! Credential routes (signup, login) are behind the fail-closed `auth_ip` rate
+//! limit and also apply `auth_account`. Cookie routes are authorized by an
+//! unguessable 256-bit token and the CSRF header, so they keep only the general
+//! limit; a strict per-IP budget there would throttle users behind a shared
+//! campus NAT on every page load.
 
 // Issuance is called by login and refresh, and the extractor by role guards,
 // which land in later slices.
 #[allow(dead_code, unused_imports)]
 pub(crate) mod access_token;
+mod cookie;
+mod csrf;
 mod handlers;
 // Entity types and OAuth insert models are consumed by AUTH-08/09.
 #[allow(dead_code, unused_imports)]
 pub(crate) mod identity;
 mod models;
 pub(crate) mod password;
-// The store is consumed by login, logout and refresh.
+// Rotation and logout-all are consumed by AUTH-07.
 #[allow(dead_code, unused_imports)]
 pub(crate) mod refresh_store;
 pub(crate) mod service;
@@ -32,13 +42,16 @@ use crate::{
 
 /// Builds the authentication router mounted below `/api/auth`.
 ///
-/// `route_layer` applies the strict per-IP policy only to matched routes, so
-/// probing unknown paths is not counted against it.
+/// `route_layer` applies the strict per-IP policy only to matched credential
+/// routes, so probing unknown paths is not counted against it.
 pub(crate) fn router(limiter: &RateLimiter) -> Router<AppState> {
-    Router::new()
+    let credentials = Router::new()
         .route("/signup", post(handlers::signup))
+        .route("/login", post(handlers::login))
         .route_layer(from_fn_with_state(
             limiter.ip_limit(limiter.policies().auth_ip),
             limit_by_ip,
-        ))
+        ));
+    let sessions = Router::new().route("/logout", post(handlers::logout));
+    credentials.merge(sessions)
 }

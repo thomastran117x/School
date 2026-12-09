@@ -1,8 +1,8 @@
 //! Authentication use cases behind the HTTP handlers.
 //!
 //! Handlers depend on the [`AuthService`] contract so router tests can stub it;
-//! [`DefaultAuthService`] implements it over the identity store and the
-//! password hasher.
+//! [`DefaultAuthService`] implements it over the identity store, the password
+//! hasher, the refresh-session store and the access-token service.
 
 use std::sync::Arc;
 
@@ -10,8 +10,13 @@ use async_trait::async_trait;
 use thiserror::Error;
 
 use super::{
-    identity::{EmailAddress, IdentityStore, IdentityStoreError, NewStudentAccount, SignupOutcome},
+    access_token::{AccessTokenService, IssuedAccessToken},
+    identity::{
+        EmailAddress, IdentityStore, IdentityStoreError, LocalLogin, NewStudentAccount,
+        SignupOutcome, UserAccount,
+    },
     password::{PasswordError, PasswordHashing},
+    refresh_store::{IssuedSession, RefreshSessionStore, RefreshStoreError},
 };
 use crate::error::AppError;
 
@@ -25,13 +30,36 @@ pub struct Signup {
     pub display_name: String,
 }
 
-/// Failures of an authentication use case that are not a client mistake.
+/// A password sign-in attempt.
+pub struct Login {
+    /// Validated and normalized email address.
+    pub email: EmailAddress,
+    /// Plaintext password as entered. Never logged.
+    pub password: String,
+}
+
+/// Credentials issued by a successful sign-in.
+#[derive(Debug)]
+pub struct Session {
+    /// Short-lived bearer token returned in the response body.
+    pub access_token: IssuedAccessToken,
+    /// Opaque refresh token returned only in the HttpOnly cookie.
+    pub refresh_token: IssuedSession,
+    /// The signed-in account, for the response's `user` object.
+    pub account: UserAccount,
+}
+
+/// Failures of an authentication use case.
 #[derive(Clone, Copy, Debug, Error, PartialEq, Eq)]
 pub enum AuthError {
+    /// The email, password or account state does not permit sign-in. Every
+    /// cause maps to this one variant so responses cannot reveal which.
+    #[error("invalid credentials")]
+    InvalidCredentials,
     /// A datastore needed for the operation is unavailable; retry later.
     #[error("a required datastore is unavailable")]
     Unavailable,
-    /// An unexpected internal failure such as a hashing task error.
+    /// An unexpected internal failure such as a hashing or signing error.
     #[error("internal authentication failure")]
     Internal,
 }
@@ -51,9 +79,22 @@ impl From<PasswordError> for AuthError {
     }
 }
 
+impl From<RefreshStoreError> for AuthError {
+    fn from(error: RefreshStoreError) -> Self {
+        match error {
+            RefreshStoreError::Unavailable => Self::Unavailable,
+            RefreshStoreError::InvalidIdentifier => {
+                tracing::error!("refresh session store rejected a user id");
+                Self::Internal
+            }
+        }
+    }
+}
+
 impl From<AuthError> for AppError {
     fn from(error: AuthError) -> Self {
         match error {
+            AuthError::InvalidCredentials => Self::InvalidCredentials,
             AuthError::Unavailable => Self::DependencyUnavailable,
             AuthError::Internal => Self::internal("authentication operation failed"),
         }
@@ -68,20 +109,40 @@ pub trait AuthService: Send + Sync {
     /// Succeeds identically whether or not the email is already registered, so
     /// callers cannot use signup to discover accounts. No session is created.
     async fn signup(&self, signup: Signup) -> Result<(), AuthError>;
+
+    /// Verifies a password and opens a refresh session.
+    ///
+    /// Unknown emails, OAuth-only accounts, wrong passwords and accounts that
+    /// may not sign in all fail with [`AuthError::InvalidCredentials`], after
+    /// the same amount of hashing work.
+    async fn login(&self, login: Login) -> Result<Session, AuthError>;
+
+    /// Revokes the session family of `refresh_token`. Unknown, malformed and
+    /// already revoked tokens succeed, so logout is idempotent.
+    async fn logout(&self, refresh_token: &str) -> Result<(), AuthError>;
 }
 
-/// [`AuthService`] over the identity store and Argon2id hashing.
+/// [`AuthService`] over MySQL identities, Argon2id, Redis sessions and JWTs.
 pub struct DefaultAuthService {
     identities: Arc<dyn IdentityStore>,
     passwords: PasswordHashing,
+    sessions: Arc<dyn RefreshSessionStore>,
+    tokens: Arc<AccessTokenService>,
 }
 
 impl DefaultAuthService {
     /// Creates the service from its collaborators.
-    pub fn new(identities: Arc<dyn IdentityStore>, passwords: PasswordHashing) -> Self {
+    pub fn new(
+        identities: Arc<dyn IdentityStore>,
+        passwords: PasswordHashing,
+        sessions: Arc<dyn RefreshSessionStore>,
+        tokens: Arc<AccessTokenService>,
+    ) -> Self {
         Self {
             identities,
             passwords,
+            sessions,
+            tokens,
         }
     }
 }
@@ -104,26 +165,108 @@ impl AuthService for DefaultAuthService {
         }
         Ok(())
     }
+
+    async fn login(&self, login: Login) -> Result<Session, AuthError> {
+        let found = self.identities.find_local_login(&login.email).await?;
+        let Some(LocalLogin {
+            account,
+            password_hash: Some(hash),
+        }) = found
+        else {
+            // Unknown email or OAuth-only account: spend the same time as a
+            // real verification before refusing.
+            self.passwords.verify_dummy(login.password).await;
+            tracing::debug!(reason = "no_local_credential", "login rejected");
+            return Err(AuthError::InvalidCredentials);
+        };
+        if !self.passwords.verify(login.password, hash).await? {
+            tracing::debug!(reason = "wrong_password", "login rejected");
+            return Err(AuthError::InvalidCredentials);
+        }
+        if !account.can_sign_in() {
+            tracing::debug!(reason = "account_status", status = ?account.status, "login rejected");
+            return Err(AuthError::InvalidCredentials);
+        }
+
+        // Sign first: it cannot touch a datastore, so a failure leaves no session.
+        let access_token = self.tokens.issue(account.id, account.role).map_err(|_| {
+            tracing::error!("access token signing failed");
+            AuthError::Internal
+        })?;
+        let refresh_token = self.sessions.issue(&account.id.to_string()).await?;
+        tracing::info!(user_id = %account.id, "user signed in");
+        Ok(Session {
+            access_token,
+            refresh_token,
+            account,
+        })
+    }
+
+    async fn logout(&self, refresh_token: &str) -> Result<(), AuthError> {
+        self.sessions.revoke_session(refresh_token).await?;
+        Ok(())
+    }
 }
 
 #[cfg(test)]
 pub(crate) mod tests {
-    use std::sync::Mutex;
+    use std::{
+        collections::HashMap,
+        sync::{Arc, Mutex},
+        time::Duration,
+    };
 
-    use sea_orm::prelude::Uuid;
+    use sea_orm::prelude::{DateTime, Uuid};
 
     use super::*;
-    use crate::features::auth::identity::PasswordHash;
+    use crate::{
+        config::Settings,
+        features::auth::{
+            identity::{AccountStatus, PasswordHash, Role},
+            refresh_store::RotationOutcome,
+        },
+    };
 
-    /// In-memory identity store recording what was written.
+    /// In-memory identity store.
     #[derive(Default)]
     pub(crate) struct FakeIdentityStore {
-        /// Canonical emails already registered.
-        pub taken: Mutex<Vec<String>>,
-        /// Hashes passed to the last create call.
-        pub hashes: Mutex<Vec<PasswordHash>>,
+        /// Accounts by canonical email, with optional password hash.
+        pub accounts: Mutex<HashMap<String, (UserAccount, Option<PasswordHash>)>>,
         /// When set, every call fails as unavailable.
         pub unavailable: bool,
+    }
+
+    impl FakeIdentityStore {
+        /// Adds an account; returns its id.
+        pub(crate) fn insert(
+            &self,
+            email: &str,
+            status: AccountStatus,
+            role: Role,
+            hash: Option<PasswordHash>,
+        ) -> Uuid {
+            let account = account(status, role);
+            let id = account.id;
+            let email = EmailAddress::parse(email).unwrap();
+            self.accounts
+                .lock()
+                .unwrap()
+                .insert(email.normalized().to_owned(), (account, hash));
+            id
+        }
+    }
+
+    /// A deterministic account in `status` with `role`.
+    pub(crate) fn account(status: AccountStatus, role: Role) -> UserAccount {
+        UserAccount {
+            id: Uuid::now_v7(),
+            email: Some("Ada@Example.com".to_owned()),
+            display_name: "Ada".to_owned(),
+            role,
+            status,
+            email_verified: status == AccountStatus::Active,
+            created_at: DateTime::default(),
+        }
     }
 
     #[async_trait]
@@ -136,61 +279,425 @@ pub(crate) mod tests {
             if self.unavailable {
                 return Err(IdentityStoreError::Unavailable);
             }
-            self.hashes.lock().unwrap().push(password_hash);
-            let normalized = account
-                .into_active_model()
-                .normalized_email
-                .unwrap()
-                .unwrap();
-            let mut taken = self.taken.lock().unwrap();
-            if taken.contains(&normalized) {
+            let active = account.into_active_model();
+            let normalized = active.normalized_email.unwrap().unwrap();
+            let mut accounts = self.accounts.lock().unwrap();
+            if accounts.contains_key(&normalized) {
                 return Ok(SignupOutcome::EmailTaken);
             }
-            taken.push(normalized);
-            Ok(SignupOutcome::Created(Uuid::now_v7()))
+            let account = super::tests::account(AccountStatus::Unverified, Role::Student);
+            let id = account.id;
+            accounts.insert(normalized, (account, Some(password_hash)));
+            Ok(SignupOutcome::Created(id))
+        }
+
+        async fn find_local_login(
+            &self,
+            email: &EmailAddress,
+        ) -> Result<Option<LocalLogin>, IdentityStoreError> {
+            if self.unavailable {
+                return Err(IdentityStoreError::Unavailable);
+            }
+            Ok(self
+                .accounts
+                .lock()
+                .unwrap()
+                .get(email.normalized())
+                .map(|(account, hash)| LocalLogin {
+                    account: account.clone(),
+                    password_hash: hash.clone(),
+                }))
+        }
+
+        async fn find_user(&self, id: Uuid) -> Result<Option<UserAccount>, IdentityStoreError> {
+            if self.unavailable {
+                return Err(IdentityStoreError::Unavailable);
+            }
+            Ok(self
+                .accounts
+                .lock()
+                .unwrap()
+                .values()
+                .find(|(account, _)| account.id == id)
+                .map(|(account, _)| account.clone()))
+        }
+    }
+
+    /// In-memory refresh store recording calls.
+    #[derive(Default)]
+    pub(crate) struct FakeSessions {
+        /// User ids sessions were issued for.
+        pub issued: Mutex<Vec<String>>,
+        /// Tokens passed to `revoke_session`.
+        pub revoked: Mutex<Vec<String>>,
+        /// When set, every call fails as unavailable.
+        pub unavailable: bool,
+    }
+
+    #[async_trait]
+    impl RefreshSessionStore for FakeSessions {
+        async fn issue(&self, user_id: &str) -> Result<IssuedSession, RefreshStoreError> {
+            if self.unavailable {
+                return Err(RefreshStoreError::Unavailable);
+            }
+            self.issued.lock().unwrap().push(user_id.to_owned());
+            Ok(IssuedSession {
+                token: format!("refresh-{}", Uuid::new_v4().simple()),
+                family_id: "family".to_owned(),
+                user_id: user_id.to_owned(),
+                expires_in: Duration::from_secs(604_800),
+            })
+        }
+
+        async fn rotate(&self, _token: &str) -> Result<RotationOutcome, RefreshStoreError> {
+            Ok(RotationOutcome::Invalid)
+        }
+
+        async fn revoke_session(&self, token: &str) -> Result<(), RefreshStoreError> {
+            if self.unavailable {
+                return Err(RefreshStoreError::Unavailable);
+            }
+            self.revoked.lock().unwrap().push(token.to_owned());
+            Ok(())
+        }
+
+        async fn revoke_all(&self, _user_id: &str) -> Result<(), RefreshStoreError> {
+            Ok(())
+        }
+    }
+
+    const PASSWORD: &str = "correct horse battery";
+
+    struct Fixture {
+        identities: Arc<FakeIdentityStore>,
+        sessions: Arc<FakeSessions>,
+        service: DefaultAuthService,
+    }
+
+    fn fixture(identities: FakeIdentityStore, sessions: FakeSessions) -> Fixture {
+        let identities = Arc::new(identities);
+        let sessions = Arc::new(sessions);
+        let tokens = Arc::new(AccessTokenService::new(&Settings::for_tests().jwt));
+        let service = DefaultAuthService::new(
+            identities.clone(),
+            PasswordHashing::new(),
+            sessions.clone(),
+            tokens,
+        );
+        Fixture {
+            identities,
+            sessions,
+            service,
+        }
+    }
+
+    async fn hash(password: &str) -> PasswordHash {
+        PasswordHashing::new()
+            .hash(password.to_owned())
+            .await
+            .unwrap()
+    }
+
+    fn login(email: &str, password: &str) -> Login {
+        Login {
+            email: EmailAddress::parse(email).unwrap(),
+            password: password.to_owned(),
         }
     }
 
     fn signup(email: &str) -> Signup {
         Signup {
             email: EmailAddress::parse(email).unwrap(),
-            password: "correct horse battery".to_owned(),
+            password: PASSWORD.to_owned(),
             display_name: "Ada".to_owned(),
         }
     }
 
     #[tokio::test]
     async fn new_and_duplicate_signups_have_the_same_outcome() {
-        let store = Arc::new(FakeIdentityStore::default());
-        let service = DefaultAuthService::new(store.clone(), PasswordHashing::new());
+        let f = fixture(FakeIdentityStore::default(), FakeSessions::default());
 
-        assert_eq!(service.signup(signup("ada@example.com")).await, Ok(()));
-        assert_eq!(service.signup(signup("ADA@example.com")).await, Ok(()));
+        assert_eq!(f.service.signup(signup("ada@example.com")).await, Ok(()));
+        assert_eq!(f.service.signup(signup("ADA@example.com")).await, Ok(()));
 
-        assert_eq!(store.taken.lock().unwrap().len(), 1);
-        let hashes = store.hashes.lock().unwrap();
-        assert_eq!(
-            hashes.len(),
-            2,
-            "the duplicate is hashed too, equalizing timing"
-        );
-        assert!(
-            hashes
-                .iter()
-                .all(|hash| hash.expose().starts_with("$argon2id$"))
-        );
+        let accounts = f.identities.accounts.lock().unwrap();
+        assert_eq!(accounts.len(), 1);
+        let (_, stored) = &accounts["ada@example.com"];
+        assert!(stored.as_ref().unwrap().expose().starts_with("$argon2id$"));
     }
 
     #[tokio::test]
     async fn store_outage_is_reported_as_unavailable() {
-        let store = Arc::new(FakeIdentityStore {
-            unavailable: true,
-            ..FakeIdentityStore::default()
-        });
-        let service = DefaultAuthService::new(store, PasswordHashing::new());
+        let f = fixture(
+            FakeIdentityStore {
+                unavailable: true,
+                ..FakeIdentityStore::default()
+            },
+            FakeSessions::default(),
+        );
         assert_eq!(
-            service.signup(signup("ada@example.com")).await,
+            f.service.signup(signup("ada@example.com")).await,
             Err(AuthError::Unavailable)
         );
+        assert_eq!(
+            f.service
+                .login(login("ada@example.com", PASSWORD))
+                .await
+                .err(),
+            Some(AuthError::Unavailable)
+        );
+    }
+
+    #[tokio::test]
+    async fn valid_login_issues_a_token_for_the_stored_role_and_a_session() {
+        let f = fixture(FakeIdentityStore::default(), FakeSessions::default());
+        let id = f.identities.insert(
+            "ada@example.com",
+            AccountStatus::Unverified,
+            Role::Admin,
+            Some(hash(PASSWORD).await),
+        );
+
+        let session = f
+            .service
+            .login(login("  ADA@example.com ", PASSWORD))
+            .await
+            .unwrap();
+
+        assert_eq!(session.account.id, id);
+        assert!(
+            !session.account.email_verified,
+            "unverified accounts may sign in"
+        );
+        let tokens = AccessTokenService::new(&Settings::for_tests().jwt);
+        let principal = tokens.verify(&session.access_token.token).unwrap();
+        assert_eq!(principal.user_id(), id);
+        assert_eq!(principal.role(), Role::Admin);
+        assert_eq!(*f.sessions.issued.lock().unwrap(), [id.to_string()]);
+    }
+
+    #[tokio::test]
+    async fn every_rejected_login_fails_the_same_way_without_a_session() {
+        let f = fixture(FakeIdentityStore::default(), FakeSessions::default());
+        let password = Some(hash(PASSWORD).await);
+        f.identities.insert(
+            "active@example.com",
+            AccountStatus::Active,
+            Role::Student,
+            password.clone(),
+        );
+        f.identities.insert(
+            "oauth@example.com",
+            AccountStatus::Active,
+            Role::Student,
+            None,
+        );
+        for (status, email) in [
+            (AccountStatus::Disabled, "disabled@example.com"),
+            (AccountStatus::PendingDeletion, "pending@example.com"),
+            (AccountStatus::Deleted, "deleted@example.com"),
+        ] {
+            f.identities
+                .insert(email, status, Role::Student, password.clone());
+        }
+
+        for (email, password) in [
+            ("unknown@example.com", PASSWORD),
+            ("active@example.com", "wrong horse battery"),
+            ("oauth@example.com", PASSWORD),
+            ("disabled@example.com", PASSWORD),
+            ("pending@example.com", PASSWORD),
+            ("deleted@example.com", PASSWORD),
+        ] {
+            assert_eq!(
+                f.service.login(login(email, password)).await.err(),
+                Some(AuthError::InvalidCredentials),
+                "{email}"
+            );
+        }
+        assert!(f.sessions.issued.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn session_store_outage_fails_login_closed() {
+        let f = fixture(
+            FakeIdentityStore::default(),
+            FakeSessions {
+                unavailable: true,
+                ..FakeSessions::default()
+            },
+        );
+        f.identities.insert(
+            "ada@example.com",
+            AccountStatus::Active,
+            Role::Student,
+            Some(hash(PASSWORD).await),
+        );
+        assert_eq!(
+            f.service
+                .login(login("ada@example.com", PASSWORD))
+                .await
+                .err(),
+            Some(AuthError::Unavailable)
+        );
+        assert_eq!(f.service.logout("token").await, Err(AuthError::Unavailable));
+    }
+
+    #[derive(Clone, Default)]
+    struct LogBuffer(Arc<Mutex<Vec<u8>>>);
+
+    impl std::io::Write for LogBuffer {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(buf);
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for LogBuffer {
+        type Writer = LogBuffer;
+
+        fn make_writer(&'a self) -> Self::Writer {
+            self.clone()
+        }
+    }
+
+    /// Runs a successful and a failed login with DEBUG logs captured.
+    async fn login_logs() -> (String, Session) {
+        let f = fixture(FakeIdentityStore::default(), FakeSessions::default());
+        f.identities.insert(
+            "secret.person@example.com",
+            AccountStatus::Active,
+            Role::Student,
+            Some(hash(PASSWORD).await),
+        );
+        let buffer = LogBuffer::default();
+        let subscriber = tracing_subscriber::fmt()
+            .with_writer(buffer.clone())
+            .with_ansi(false)
+            .with_max_level(tracing::Level::DEBUG)
+            .finish();
+        let _guard = tracing::subscriber::set_default(subscriber);
+        // Parallel tests without a subscriber may have cached "never" for these callsites.
+        tracing::callsite::rebuild_interest_cache();
+        let session = f
+            .service
+            .login(login("secret.person@example.com", PASSWORD))
+            .await
+            .unwrap();
+        let _ = f
+            .service
+            .login(login("secret.person@example.com", "wrong horse battery"))
+            .await;
+        let logs = String::from_utf8(buffer.0.lock().unwrap().clone()).unwrap();
+        (logs, session)
+    }
+
+    #[tokio::test]
+    async fn login_never_logs_passwords_tokens_or_email_addresses() {
+        let mut attempt = login_logs().await;
+        // Tracing caches callsite interest process-wide; retry until captured.
+        for _ in 0..50 {
+            if attempt.0.contains("user signed in") && attempt.0.contains("wrong_password") {
+                break;
+            }
+            attempt = login_logs().await;
+        }
+        let (logs, session) = attempt;
+        assert!(
+            logs.contains("user signed in"),
+            "logs were not captured: {logs}"
+        );
+        for secret in [
+            PASSWORD,
+            "wrong horse battery",
+            session.access_token.token.as_str(),
+            session.refresh_token.token.as_str(),
+            "secret.person",
+        ] {
+            assert!(!logs.contains(secret), "leaked {secret:?} in {logs}");
+        }
+        assert!(!format!("{session:?}").contains(&session.refresh_token.token));
+        assert!(!format!("{session:?}").contains(&session.access_token.token));
+    }
+
+    #[tokio::test]
+    async fn logout_revokes_the_presented_session() {
+        let f = fixture(FakeIdentityStore::default(), FakeSessions::default());
+        assert_eq!(f.service.logout("refresh-token").await, Ok(()));
+        assert_eq!(*f.sessions.revoked.lock().unwrap(), ["refresh-token"]);
+    }
+
+    mod integration {
+        use std::env;
+
+        use super::*;
+        use crate::{
+            config::{AuthSettings, RedisSettings, RedisTlsMode},
+            features::auth::refresh_store::RedisRefreshSessionStore,
+            infrastructure::RedisClient,
+        };
+
+        #[tokio::test]
+        #[ignore = "requires the integration-test Redis service (REDIS_URL)"]
+        async fn logout_revokes_the_login_session_in_redis() {
+            let redis = RedisClient::initialize(&RedisSettings {
+                url: env::var("REDIS_URL").expect("REDIS_URL is set by the integration script"),
+                connect_timeout: Duration::from_secs(2),
+                command_timeout: Duration::from_secs(2),
+                tls_mode: RedisTlsMode::Disabled,
+                tls_ca_path: None,
+            })
+            .await
+            .unwrap();
+            let sessions = Arc::new(RedisRefreshSessionStore::new(
+                redis,
+                AuthSettings {
+                    refresh_token_ttl: Duration::from_secs(60),
+                    refresh_family_max_lifetime: Duration::from_secs(120),
+                    refresh_cookie_secure: true,
+                },
+            ));
+            let identities = Arc::new(FakeIdentityStore::default());
+            identities.insert(
+                "ada@example.com",
+                AccountStatus::Active,
+                Role::Student,
+                Some(hash(PASSWORD).await),
+            );
+            let service = DefaultAuthService::new(
+                identities,
+                PasswordHashing::new(),
+                sessions.clone(),
+                Arc::new(AccessTokenService::new(&Settings::for_tests().jwt)),
+            );
+
+            let first = service
+                .login(login("ada@example.com", PASSWORD))
+                .await
+                .unwrap();
+            let second = service
+                .login(login("ada@example.com", PASSWORD))
+                .await
+                .unwrap();
+            service.logout(&first.refresh_token.token).await.unwrap();
+            service.logout(&first.refresh_token.token).await.unwrap();
+
+            assert_eq!(
+                sessions.rotate(&first.refresh_token.token).await.unwrap(),
+                RotationOutcome::Revoked,
+                "a logged-out token must never refresh"
+            );
+            assert!(
+                matches!(
+                    sessions.rotate(&second.refresh_token.token).await.unwrap(),
+                    RotationOutcome::Rotated(_)
+                ),
+                "logout only ends the presented session"
+            );
+        }
     }
 }

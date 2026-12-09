@@ -9,12 +9,17 @@
 //! are logged here with a fixed label only. Expected outcomes, such as an email
 //! address that is already registered, are part of the `Ok` value.
 
+use std::fmt;
+
 use async_trait::async_trait;
-use sea_orm::{ActiveValue, DbErr, EntityTrait, SqlErr, TransactionTrait, prelude::Uuid};
+use sea_orm::{
+    ActiveValue, ColumnTrait, DbErr, EntityTrait, QueryFilter, SqlErr, TransactionTrait,
+    prelude::{DateTime, Uuid},
+};
 use thiserror::Error;
 
 use super::{
-    NewLocalCredential, NewStudentAccount, PasswordHash,
+    AccountStatus, EmailAddress, NewLocalCredential, NewStudentAccount, PasswordHash, Role,
     entities::{local_credential, user},
 };
 use crate::infrastructure::{DatabaseClient, DatabaseError};
@@ -26,6 +31,76 @@ pub enum SignupOutcome {
     Created(Uuid),
     /// Another account already uses the canonical email; nothing was written.
     EmailTaken,
+}
+
+/// Current state of one account, without credential material.
+///
+/// `Debug` omits the email address and display name, which are personal data.
+#[derive(Clone, PartialEq, Eq)]
+pub struct UserAccount {
+    /// Immutable account id.
+    pub id: Uuid,
+    /// Email as entered; `None` only for a deleted tombstone.
+    pub email: Option<String>,
+    /// Name shown to other users.
+    pub display_name: String,
+    /// Current authorization role.
+    pub role: Role,
+    /// Current lifecycle state.
+    pub status: AccountStatus,
+    /// Whether the email address has been verified.
+    pub email_verified: bool,
+    /// Creation time (UTC).
+    pub created_at: DateTime,
+}
+
+impl UserAccount {
+    /// Whether the account may hold a session.
+    ///
+    /// `UNVERIFIED` and `ACTIVE` accounts may; disabled, pending-deletion and
+    /// deleted accounts may not. Unverified accounts are restricted by the
+    /// operations that require verification, not at sign-in.
+    pub fn can_sign_in(&self) -> bool {
+        matches!(
+            self.status,
+            AccountStatus::Unverified | AccountStatus::Active
+        )
+    }
+}
+
+impl From<user::Model> for UserAccount {
+    fn from(model: user::Model) -> Self {
+        Self {
+            id: model.id,
+            email: model.email,
+            display_name: model.display_name,
+            role: model.role,
+            status: model.account_status,
+            email_verified: model.email_verified_at.is_some(),
+            created_at: model.created_at,
+        }
+    }
+}
+
+impl fmt::Debug for UserAccount {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("UserAccount")
+            .field("id", &self.id)
+            .field("role", &self.role)
+            .field("status", &self.status)
+            .field("email_verified", &self.email_verified)
+            .finish_non_exhaustive()
+    }
+}
+
+/// An account found by email for password sign-in.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LocalLogin {
+    /// The account.
+    pub account: UserAccount,
+    /// Its password hash; `None` for an OAuth-only account.
+    pub password_hash: Option<PasswordHash>,
 }
 
 /// The identity datastore could not complete the operation.
@@ -48,6 +123,16 @@ pub trait IdentityStore: Send + Sync {
         account: NewStudentAccount,
         password_hash: PasswordHash,
     ) -> Result<SignupOutcome, IdentityStoreError>;
+
+    /// Finds the account whose canonical email is `email`, with its password
+    /// hash if it has a local credential.
+    async fn find_local_login(
+        &self,
+        email: &EmailAddress,
+    ) -> Result<Option<LocalLogin>, IdentityStoreError>;
+
+    /// Reads the current state of the account `id`.
+    async fn find_user(&self, id: Uuid) -> Result<Option<UserAccount>, IdentityStoreError>;
 }
 
 /// [`IdentityStore`] backed by the shared MySQL pool.
@@ -74,6 +159,37 @@ impl IdentityStore for MySqlIdentityStore {
             .run(move |db| Box::pin(create_local_student(db, account, password_hash)))
             .await
             .map_err(|error| unavailable("create_local_student", &error))
+    }
+
+    async fn find_local_login(
+        &self,
+        email: &EmailAddress,
+    ) -> Result<Option<LocalLogin>, IdentityStoreError> {
+        let normalized = email.normalized().to_owned();
+        let found = self
+            .database
+            .run(move |db| {
+                Box::pin(
+                    user::Entity::find()
+                        .filter(user::Column::NormalizedEmail.eq(normalized))
+                        .find_also_related(local_credential::Entity)
+                        .one(db),
+                )
+            })
+            .await
+            .map_err(|error| unavailable("find_local_login", &error))?;
+        Ok(found.map(|(user, credential)| LocalLogin {
+            account: user.into(),
+            password_hash: credential.map(|credential| credential.password_hash),
+        }))
+    }
+
+    async fn find_user(&self, id: Uuid) -> Result<Option<UserAccount>, IdentityStoreError> {
+        self.database
+            .run(move |db| Box::pin(user::Entity::find_by_id(id).one(db)))
+            .await
+            .map(|user| user.map(UserAccount::from))
+            .map_err(|error| unavailable("find_user", &error))
     }
 }
 
@@ -242,6 +358,73 @@ mod tests {
                 .unwrap();
             assert_eq!(rows.len(), 1);
             assert_eq!(rows[0].display_name, "First");
+        }
+
+        #[tokio::test]
+        #[ignore = "requires the integration-test MySQL instance (DATABASE_URL)"]
+        async fn finds_local_logins_case_insensitively_and_users_by_id() {
+            let store = MySqlIdentityStore::new(client().await);
+            let email = unique_email();
+            let SignupOutcome::Created(user_id) = store
+                .create_local_student(NewStudentAccount::new(&email, "Grace".to_owned()), hash())
+                .await
+                .unwrap()
+            else {
+                panic!("signup should create an account");
+            };
+
+            let lookup = EmailAddress::parse(&email.as_str().to_lowercase()).unwrap();
+            let login = store
+                .find_local_login(&lookup)
+                .await
+                .unwrap()
+                .expect("account should be found by canonical email");
+            assert_eq!(login.account.id, user_id);
+            assert_eq!(login.account.role, Role::Student);
+            assert_eq!(login.account.status, AccountStatus::Unverified);
+            assert!(!login.account.email_verified);
+            assert!(login.account.can_sign_in());
+            assert_eq!(
+                login.password_hash.expect("local credential").expose(),
+                HASH
+            );
+
+            let account = store
+                .find_user(user_id)
+                .await
+                .unwrap()
+                .expect("user exists");
+            assert_eq!(account, login.account);
+            assert_eq!(account.display_name, "Grace");
+
+            assert!(
+                store
+                    .find_local_login(&unique_email())
+                    .await
+                    .unwrap()
+                    .is_none()
+            );
+            assert!(store.find_user(Uuid::now_v7()).await.unwrap().is_none());
+        }
+
+        #[tokio::test]
+        #[ignore = "requires the integration-test MySQL instance (DATABASE_URL)"]
+        async fn oauth_only_accounts_have_no_password_hash() {
+            let client = client().await;
+            let store = MySqlIdentityStore::new(client.clone());
+            let email = unique_email();
+            let user = NewStudentAccount::new(&email, "OAuth".to_owned()).into_active_model();
+            client
+                .run(move |db| Box::pin(user::Entity::insert(user).exec_without_returning(db)))
+                .await
+                .unwrap();
+
+            let login = store
+                .find_local_login(&email)
+                .await
+                .unwrap()
+                .expect("found");
+            assert!(login.password_hash.is_none());
         }
 
         #[tokio::test]

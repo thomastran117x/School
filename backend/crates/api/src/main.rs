@@ -55,7 +55,12 @@ async fn main() -> anyhow::Result<()> {
         "access token service ready"
     );
     let identities = Arc::new(MySqlIdentityStore::new(database.clone()));
-    let auth = Arc::new(DefaultAuthService::new(identities, PasswordHashing::new()));
+    let auth = Arc::new(DefaultAuthService::new(
+        identities.clone(),
+        PasswordHashing::new(),
+        refresh_sessions.clone(),
+        access_tokens.clone(),
+    ));
     let course_cache = Arc::new(CourseCache::new(
         redis.clone(),
         settings.course_cache.clone(),
@@ -84,6 +89,7 @@ async fn main() -> anyhow::Result<()> {
         refresh_sessions,
         access_tokens,
         auth,
+        identities,
         course_cache,
         metrics: metrics.clone(),
         rate_limiter,

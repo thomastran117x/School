@@ -99,6 +99,7 @@ Configuration comes from environment variables. For local Cargo runs, `dotenvy` 
 | `SHUTDOWN_TIMEOUT_MS` | No | `10000` | Maximum time in-flight requests may drain after SIGTERM/SIGINT before connections are dropped; see [Graceful shutdown](#graceful-shutdown) |
 | `REFRESH_TOKEN_TTL_SECONDS` | No | `604800` | Lifetime of each refresh token (1 second to 30 days) |
 | `REFRESH_FAMILY_MAX_LIFETIME_SECONDS` | No | `2592000` | Absolute lifetime of a refresh-session family; at least the token TTL, at most 30 days |
+| `AUTH_REFRESH_COOKIE_SECURE` | No | `true` | `Secure` attribute of the refresh cookie; `false` is refused unless `APP_ENV=development` (browsers already treat `http://localhost` as secure) |
 | `JWT_SIGNING_KEY_ID` | Yes | — | `kid` of the active signing key: 1-64 characters of `A-Z a-z 0-9 . _ -` |
 | `JWT_SIGNING_KEY` | Yes | — | Base64 Ed25519 PKCS#8 DER private key; never logged. The published dev key is refused unless `APP_ENV=development`; see [Access tokens](#access-tokens) |
 | `JWT_VERIFICATION_KEYS` | No | empty | Extra public keys accepted during rotation: comma-separated `kid:base64-SPKI-DER`, at most 4, unique kids |
@@ -117,7 +118,7 @@ Configuration comes from environment variables. For local Cargo runs, `dotenvy` 
 | `HTTP_MAX_BODY_BYTES` | No | `1048576` | Maximum request body size; larger bodies get `413` |
 | `CORS_ALLOWED_ORIGINS` | No | empty | Comma-separated exact frontend origins; empty disables CORS; `*` and paths are rejected |
 | `CORS_ALLOWED_METHODS` | No | `GET,POST,PUT,PATCH,DELETE,OPTIONS` | Methods allowed cross-origin |
-| `CORS_ALLOWED_HEADERS` | No | `authorization,content-type,x-request-id` | Request headers allowed cross-origin |
+| `CORS_ALLOWED_HEADERS` | No | `authorization,content-type,x-csrf-protection,x-request-id` | Request headers allowed cross-origin; keep `x-csrf-protection` for browser logout and refresh |
 | `CORS_ALLOW_CREDENTIALS` | No | `false` | Allow credentialed CORS; never combined with a wildcard origin |
 | `CORS_MAX_AGE_SECS` | No | `600` | Preflight cache lifetime |
 | `RATE_LIMIT_ENABLED` | No | `true` | Master switch for rate limiting (a startup warning is logged when off) |
@@ -266,7 +267,14 @@ Refresh sessions are auth-critical and share Redis with disposable caches. Full 
 
 ### Authentication API
 
-Routes live in `crates/api/src/features/auth/` and are mounted below `/api/auth`. Every route sits behind the fail-closed `auth_ip` limit. Routes that take an email also consume one `auth_account` token for the normalized address. Responses set `Cache-Control: no-store`. A MySQL or Redis outage returns `503` `service_unavailable`, and no partial state is left behind.
+Routes live in `crates/api/src/features/auth/` and are mounted below `/api/auth`. Credential routes (signup, login) sit behind the fail-closed `auth_ip` limit and also consume one `auth_account` token for the normalized address. Cookie routes (logout, and refresh in AUTH-07) keep only the general limit: they are authorized by an unguessable 256-bit token plus the CSRF header, and a strict per-IP budget would throttle every user behind a shared campus NAT on each page load. Responses set `Cache-Control: no-store`. A MySQL or Redis outage returns `503` `service_unavailable`, and no partial state is left behind.
+
+**Token transport.** The access token is returned in the JSON body. Browsers keep it in memory only and send it as `Authorization: Bearer`. The refresh token is never in a body; it travels only in the `school_refresh` cookie: `HttpOnly; Secure; SameSite=Strict; Path=/api/auth`, no `Domain`, and `Max-Age` set to the session lifetime. The browser calls the API origin directly with `credentials: "include"`. That requires:
+
+- `CORS_ALLOWED_ORIGINS` listing the exact frontend origin and `CORS_ALLOW_CREDENTIALS=true`;
+- the frontend and API on the same site (for example `app.example.com` and `api.example.com`, or two `localhost` ports), because `SameSite=Strict` cookies are not sent cross-site.
+
+**CSRF.** Cookie-authorized routes require the header `X-CSRF-Protection: 1` and otherwise return `403` `forbidden`. A form or navigation cannot set a custom header. A cross-origin `fetch` that sets one triggers a CORS preflight, which the exact-origin allowlist refuses for any other origin. Together with `SameSite=Strict`, this blocks forged logout and refresh requests. Bearer routes need no CSRF header, because browsers never attach `Authorization` automatically.
 
 **`POST /api/auth/signup`** registers a student.
 
@@ -278,6 +286,27 @@ Routes live in `crates/api/src/features/auth/` and are mounted below `/api/auth`
 - Atomicity: the `users` and `local_credentials` rows are inserted in one transaction. Concurrent signups for one address are decided by `uq_users_normalized_email`: exactly one wins and the others are treated as duplicates.
 - Errors: `400` for non-JSON, `422` for invalid fields, `429`/`503` from the rate limiter, `503` `service_unavailable` when MySQL is unavailable.
 - **Unverified accounts.** Verification email delivery is owned by AUTH-13 (#39) and is not sent yet. It will hook into `DefaultAuthService::signup` after the account is created. If delivery fails, the account stays `UNVERIFIED` and the user can request a new link. Unverified accounts may sign in; responses expose `email_verified: false`, and AUTH-13 gates sensitive operations on verification.
+
+**`POST /api/auth/login`** exchanges email and password for tokens.
+
+- Body: `{"email", "password"}`, unknown fields rejected. The password is checked only for presence (at most 1024 characters), not against the signup policy, so a policy change never locks out existing users.
+- Account policy: `UNVERIFIED` and `ACTIVE` accounts may sign in. `DISABLED`, `PENDING_DELETION` and `DELETED` accounts may not.
+- Success: `200` with `{"access_token", "token_type": "Bearer", "expires_in", "user": {"id", "email", "display_name", "role", "email_verified"}}`, plus the refresh cookie. The token's role is read from MySQL, never from the request.
+- Failure: an unknown email, an OAuth-only account, a wrong password and a refused account state all return the same `401` `invalid_credentials` ("invalid email or password"). Each path performs one Argon2id verification, so timing does not distinguish them. The cause is logged at debug level only, without the email.
+- `422` for a malformed body, `429`/`503` from the rate limiters, `503` `service_unavailable` when MySQL or Redis is down. No session is created on failure.
+
+**`POST /api/auth/logout`** ends the current session.
+
+- Requires `X-CSRF-Protection: 1`. Reads the refresh cookie and revokes its whole session family in Redis, so that token and any successor can never refresh again.
+- Returns `204` and expires the cookie, also when no cookie or an unknown token was sent (idempotent).
+- If Redis is down the session cannot be revoked: the response is `503` and the cookie is kept so the client can retry. Fail closed.
+- An access token issued before logout stays valid until it expires (at most `JWT_ACCESS_TOKEN_TTL_SECONDS`); see [Access tokens](#access-tokens).
+
+**`GET /api/users/me`** (`features/users/`) returns the caller's own profile.
+
+- Requires `Authorization: Bearer <access token>`. The user id comes only from the verified token.
+- `200` with `{"id", "email", "display_name", "role", "email_verified", "created_at"}`. Role and verification are read from MySQL. Credentials and lifecycle fields are never included.
+- `401` `unauthorized` for a missing, malformed, expired or wrongly signed token. Also `401` when the account no longer exists or may not sign in, so a still-valid token cannot read a closed account. `503` when MySQL is down.
 
 ### Identity model
 

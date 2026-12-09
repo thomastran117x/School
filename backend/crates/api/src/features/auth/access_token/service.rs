@@ -137,6 +137,13 @@ impl AccessTokenService {
         self.verify_at(token, unix_now())
     }
 
+    /// Issues a token that expired an hour ago, for rejection tests elsewhere.
+    #[cfg(test)]
+    pub(crate) fn issue_expired(&self, user_id: Uuid, role: Role) -> IssuedAccessToken {
+        self.issue_at(user_id, role, unix_now() - 3_600 - MAX_TEST_SKEW)
+            .expect("test keys sign")
+    }
+
     /// Issues a token as if the current time were `now` (Unix seconds).
     fn issue_at(
         &self,
@@ -307,6 +314,10 @@ fn map_decode_error(error: jsonwebtoken::errors::Error) -> AccessTokenError {
 fn whole_seconds(duration: Duration) -> i64 {
     i64::try_from(duration.as_secs()).unwrap_or(i64::MAX)
 }
+
+/// Margin beyond the maximum configurable clock skew used by test helpers.
+#[cfg(test)]
+const MAX_TEST_SKEW: i64 = 300;
 
 /// Returns the current Unix time in seconds.
 ///

@@ -39,6 +39,10 @@ pub enum AppError {
     /// Authentication is missing or invalid.
     #[error("authentication required")]
     Unauthorized,
+    /// A sign-in attempt failed. One variant covers unknown accounts, wrong
+    /// passwords and accounts that may not sign in, so none can be told apart.
+    #[error("invalid credentials")]
+    InvalidCredentials,
     /// The caller is authenticated but not permitted to perform the action.
     #[error("forbidden")]
     Forbidden,
@@ -125,7 +129,7 @@ impl AppError {
         match self {
             Self::Validation(_) => StatusCode::BAD_REQUEST,
             Self::UnprocessableEntity(_) => StatusCode::UNPROCESSABLE_ENTITY,
-            Self::Unauthorized => StatusCode::UNAUTHORIZED,
+            Self::Unauthorized | Self::InvalidCredentials => StatusCode::UNAUTHORIZED,
             Self::Forbidden => StatusCode::FORBIDDEN,
             Self::NotFound => StatusCode::NOT_FOUND,
             Self::MethodNotAllowed => StatusCode::METHOD_NOT_ALLOWED,
@@ -145,6 +149,7 @@ impl AppError {
             Self::Validation(_) => "validation_error",
             Self::UnprocessableEntity(_) => "validation_failed",
             Self::Unauthorized => "unauthorized",
+            Self::InvalidCredentials => "invalid_credentials",
             Self::Forbidden => "forbidden",
             Self::NotFound => "not_found",
             Self::MethodNotAllowed => "method_not_allowed",
@@ -163,6 +168,7 @@ impl AppError {
             Self::Validation(message) | Self::Conflict(message) => message,
             Self::UnprocessableEntity(_) => "request validation failed",
             Self::Unauthorized => "authentication required",
+            Self::InvalidCredentials => "invalid email or password",
             Self::Forbidden => "forbidden",
             Self::NotFound => "resource not found",
             Self::MethodNotAllowed => "method not allowed",
@@ -258,6 +264,11 @@ mod tests {
                 StatusCode::UNAUTHORIZED,
                 "unauthorized",
             ),
+            (
+                AppError::InvalidCredentials,
+                StatusCode::UNAUTHORIZED,
+                "invalid_credentials",
+            ),
             (AppError::Forbidden, StatusCode::FORBIDDEN, "forbidden"),
             (AppError::NotFound, StatusCode::NOT_FOUND, "not_found"),
             (
@@ -349,6 +360,7 @@ mod tests {
                 .map(|value| value.to_str().unwrap().to_owned())
         };
         assert_eq!(challenge(AppError::Unauthorized).as_deref(), Some("Bearer"));
+        assert_eq!(challenge(AppError::InvalidCredentials), None);
         assert_eq!(challenge(AppError::Forbidden), None);
         assert_eq!(challenge(AppError::NotFound), None);
     }
