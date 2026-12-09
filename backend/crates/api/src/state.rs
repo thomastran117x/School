@@ -47,8 +47,9 @@ pub struct AppState {
     pub opensearch: OpenSearch,
     /// Health service used by liveness and readiness handlers.
     pub(crate) health: Arc<dyn HealthService>,
-    /// Refresh-session store consumed by the authentication endpoints.
-    #[allow(dead_code)] // Consumed by AUTH-07.
+    /// Refresh-session store; the auth service holds its own handle, and this
+    /// one is kept for features that revoke sessions directly (AUTH-12).
+    #[allow(dead_code)]
     pub(crate) refresh_sessions: Arc<dyn RefreshSessionStore>,
     /// Stateless access-token signer and verifier; needs no datastore.
     pub(crate) access_tokens: Arc<AccessTokenService>,

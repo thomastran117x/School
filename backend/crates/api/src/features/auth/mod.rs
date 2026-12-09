@@ -4,6 +4,9 @@
 //! - `POST /login` exchanges email and password for an access token and a
 //!   refresh cookie (AUTH-02).
 //! - `POST /logout` revokes the cookie's refresh session (AUTH-02).
+//! - `POST /refresh` rotates the refresh cookie and issues a new access token
+//!   (AUTH-07).
+//! - `POST /logout-all` revokes every session of the bearer (AUTH-07).
 //!
 //! Building blocks: the stateless JWT access-token service and its
 //! `AuthenticatedPrincipal` extractor (AUTH-06), the Redis refresh-session store
@@ -28,8 +31,6 @@ mod handlers;
 pub(crate) mod identity;
 mod models;
 pub(crate) mod password;
-// Rotation and logout-all are consumed by AUTH-07.
-#[allow(dead_code, unused_imports)]
 pub(crate) mod refresh_store;
 pub(crate) mod service;
 
@@ -52,6 +53,9 @@ pub(crate) fn router(limiter: &RateLimiter) -> Router<AppState> {
             limiter.ip_limit(limiter.policies().auth_ip),
             limit_by_ip,
         ));
-    let sessions = Router::new().route("/logout", post(handlers::logout));
+    let sessions = Router::new()
+        .route("/refresh", post(handlers::refresh))
+        .route("/logout", post(handlers::logout))
+        .route("/logout-all", post(handlers::logout_all));
     credentials.merge(sessions)
 }

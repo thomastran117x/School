@@ -21,7 +21,7 @@ return 1
 /// Atomically spends a token and stores its successor.
 ///
 /// KEYS: presented token, successor token. ARGV: family key prefix, token TTL ms.
-/// Returns `{status}` or `{'rotated', user, family}`.
+/// Returns `{status}` or `{'rotated', user, family, successor TTL ms}`.
 pub(super) const ROTATE: &str = r"
 local record = redis.call('HMGET', KEYS[1], 'family', 'user', 'used')
 if not record[1] then

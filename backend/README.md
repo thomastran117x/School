@@ -267,7 +267,7 @@ Refresh sessions are auth-critical and share Redis with disposable caches. Full 
 
 ### Authentication API
 
-Routes live in `crates/api/src/features/auth/` and are mounted below `/api/auth`. Credential routes (signup, login) sit behind the fail-closed `auth_ip` limit and also consume one `auth_account` token for the normalized address. Cookie routes (logout, and refresh in AUTH-07) keep only the general limit: they are authorized by an unguessable 256-bit token plus the CSRF header, and a strict per-IP budget would throttle every user behind a shared campus NAT on each page load. Responses set `Cache-Control: no-store`. A MySQL or Redis outage returns `503` `service_unavailable`, and no partial state is left behind.
+Routes live in `crates/api/src/features/auth/` and are mounted below `/api/auth`. Credential routes (signup, login) sit behind the fail-closed `auth_ip` limit and also consume one `auth_account` token for the normalized address. Cookie routes (refresh, logout) keep only the general limit: they are authorized by an unguessable 256-bit token plus the CSRF header, and a strict per-IP budget would throttle every user behind a shared campus NAT on each page load. Responses set `Cache-Control: no-store`. A MySQL or Redis outage returns `503` `service_unavailable`, and no partial state is left behind.
 
 **Token transport.** The access token is returned in the JSON body. Browsers keep it in memory only and send it as `Authorization: Bearer`. The refresh token is never in a body; it travels only in the `school_refresh` cookie: `HttpOnly; Secure; SameSite=Strict; Path=/api/auth`, no `Domain`, and `Max-Age` set to the session lifetime. The browser calls the API origin directly with `credentials: "include"`. That requires:
 
@@ -301,6 +301,29 @@ Routes live in `crates/api/src/features/auth/` and are mounted below `/api/auth`
 - Returns `204` and expires the cookie, also when no cookie or an unknown token was sent (idempotent).
 - If Redis is down the session cannot be revoked: the response is `503` and the cookie is kept so the client can retry. Fail closed.
 - An access token issued before logout stays valid until it expires (at most `JWT_ACCESS_TOKEN_TTL_SECONDS`); see [Access tokens](#access-tokens).
+
+**`POST /api/auth/refresh`** trades the refresh cookie for a new access token.
+
+- Requires `X-CSRF-Protection: 1` (otherwise `403`). Takes no body.
+- Rotation is one atomic Redis script: the presented token is spent and a successor is stored in the same family. Its TTL is `REFRESH_TOKEN_TTL_SECONDS`, capped by the family's remaining `REFRESH_FAMILY_MAX_LIFETIME_SECONDS`, so no session outlives the family limit however often it rotates.
+- The account is then re-read from MySQL. The new access token carries the **current** role. An account that is now disabled, pending deletion, deleted or missing loses **every** session (`revoke_all`) and gets `401`.
+- `200` returns the same body as login and sets the successor cookie.
+- `401` `unauthorized`, with the cookie cleared, when the cookie is missing, unknown, expired, revoked or **replayed**. Presenting an already rotated token is treated as theft: the store revokes the whole family, so the attacker's and the victim's successors both stop working and the user must sign in again.
+- Concurrent refreshes with one token: exactly one succeeds. The others count as replays and revoke the family. Clients must therefore refresh single-flight, including across browser tabs (for example with the Web Locks API).
+- `503` `service_unavailable` when Redis is down. Nothing changed and the cookie is kept (fail closed).
+- `503` when the token rotated but MySQL could not confirm the account. The response still sets the successor cookie, so a retry succeeds instead of the session being lost.
+
+**`POST /api/auth/logout-all`** revokes every session of the caller ("sign out everywhere").
+
+- Requires `Authorization: Bearer <access token>`. No CSRF header is needed, because browsers never attach bearer tokens automatically.
+- `204`, and clears this browser's cookie. `401` without a valid token. `503` when Redis is down.
+
+**Session lifecycle and outages.**
+
+- The frontend keeps the access token in memory. It refreshes shortly before `expires_in`, and once on page load to restore a session.
+- When refresh returns `401`, the session is over: send the user to sign in.
+- When it returns `503`, keep the user on the page and retry with backoff. The cookie is still valid, or was already replaced by the successor. If Redis stays down, users cannot refresh or log out, and must sign in again once it recovers if their session expired meanwhile.
+- Access tokens keep working during a Redis outage until they expire, because they are verified without Redis.
 
 **`GET /api/users/me`** (`features/users/`) returns the caller's own profile.
 
