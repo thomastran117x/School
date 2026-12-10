@@ -12,11 +12,13 @@ use crate::{
 pub(crate) enum Provider {
     /// Google (`/oauth/google/...`).
     Google,
+    /// Microsoft personal and work or school accounts (`/oauth/microsoft/...`).
+    Microsoft,
 }
 
 impl Provider {
     /// Every supported provider.
-    pub(crate) const ALL: [Self; 1] = [Self::Google];
+    pub(crate) const ALL: [Self; 2] = [Self::Google, Self::Microsoft];
 
     /// Parses a route slug.
     pub(crate) fn from_slug(slug: &str) -> Option<Self> {
@@ -29,6 +31,7 @@ impl Provider {
     pub(crate) const fn slug(self) -> &'static str {
         match self {
             Self::Google => "google",
+            Self::Microsoft => "microsoft",
         }
     }
 
@@ -36,6 +39,7 @@ impl Provider {
     pub(crate) const fn identity_provider(self) -> IdentityProvider {
         match self {
             Self::Google => IdentityProvider::Google,
+            Self::Microsoft => IdentityProvider::Microsoft,
         }
     }
 }
@@ -68,24 +72,60 @@ impl ProviderConfig {
 
     /// Whether an ID token's `iss` claim is this provider's.
     ///
-    /// Google documents two spellings of its production issuer.
-    pub(crate) fn accepts_issuer(&self, issuer: &str) -> bool {
+    /// Google documents two spellings of its production issuer. Microsoft's
+    /// multi-tenant endpoint issues tokens from each user's own tenant, so the
+    /// issuer must be exactly `{authority}/{tid}/v2.0` for the token's `tid`,
+    /// which must be a GUID.
+    pub(crate) fn accepts_issuer(&self, issuer: &str, tenant: Option<&str>) -> bool {
         match self.provider {
             Provider::Google => {
                 issuer == self.settings.issuer
                     || (self.settings.issuer == GOOGLE_ISSUER && issuer == "accounts.google.com")
             }
+            Provider::Microsoft => tenant.is_some_and(|tenant| {
+                is_guid(tenant) && issuer == format!("{}/{tenant}/v2.0", self.settings.issuer)
+            }),
         }
     }
+
+    /// The tenant to store with the identity: Microsoft's `tid`, nothing for
+    /// other providers.
+    pub(crate) fn tenant(&self, tenant: Option<String>) -> Option<String> {
+        match self.provider {
+            Provider::Google => None,
+            Provider::Microsoft => tenant,
+        }
+    }
+
+    /// Whether the provider's `email_verified` claim can be trusted.
+    ///
+    /// Microsoft Entra ID does not guarantee that a work or school account's
+    /// `email` was verified, so Microsoft accounts verify through School's own
+    /// email flow.
+    pub(crate) fn trusts_email_verification(&self) -> bool {
+        match self.provider {
+            Provider::Google => true,
+            Provider::Microsoft => false,
+        }
+    }
+}
+
+/// Whether `value` is a GUID in its canonical `8-4-4-4-12` hexadecimal form.
+fn is_guid(value: &str) -> bool {
+    let groups: Vec<&str> = value.split('-').collect();
+    groups.len() == 5
+        && groups.iter().zip([8, 4, 4, 4, 12]).all(|(group, length)| {
+            group.len() == length && group.bytes().all(|byte| byte.is_ascii_hexdigit())
+        })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    fn google(issuer: &str) -> ProviderConfig {
+    fn config(provider: Provider, issuer: &str) -> ProviderConfig {
         ProviderConfig {
-            provider: Provider::Google,
+            provider,
             settings: OidcClientSettings {
                 client_id: "client".to_owned(),
                 client_secret: "secret".to_owned(),
@@ -96,6 +136,10 @@ mod tests {
                 jwks_url: Url::parse("https://idp.example/jwks").unwrap(),
             },
         }
+    }
+
+    fn google(issuer: &str) -> ProviderConfig {
+        config(Provider::Google, issuer)
     }
 
     #[test]
@@ -131,11 +175,50 @@ mod tests {
     #[test]
     fn google_accepts_both_documented_issuers_only_in_production() {
         let production = google(GOOGLE_ISSUER);
-        assert!(production.accepts_issuer("https://accounts.google.com"));
-        assert!(production.accepts_issuer("accounts.google.com"));
-        assert!(!production.accepts_issuer("https://evil.example"));
+        assert!(production.accepts_issuer("https://accounts.google.com", None));
+        assert!(production.accepts_issuer("accounts.google.com", None));
+        assert!(!production.accepts_issuer("https://evil.example", None));
         let test = google("http://127.0.0.1:9");
-        assert!(test.accepts_issuer("http://127.0.0.1:9"));
-        assert!(!test.accepts_issuer("accounts.google.com"));
+        assert!(test.accepts_issuer("http://127.0.0.1:9", None));
+        assert!(!test.accepts_issuer("accounts.google.com", None));
+        assert_eq!(production.tenant(Some("t".to_owned())), None);
+    }
+
+    #[test]
+    fn microsoft_issuers_must_match_the_tokens_own_guid_tenant() {
+        let microsoft = config(Provider::Microsoft, "https://login.microsoftonline.com");
+        let personal = "9188040d-6c67-4c5b-b112-36a304b66dad";
+        let organization = "72f988bf-86f1-41af-91ab-2d7cd011db47";
+        for tenant in [personal, organization] {
+            let issuer = format!("https://login.microsoftonline.com/{tenant}/v2.0");
+            assert!(microsoft.accepts_issuer(&issuer, Some(tenant)), "{tenant}");
+        }
+        let issuer = format!("https://login.microsoftonline.com/{organization}/v2.0");
+        assert!(
+            !microsoft.accepts_issuer(&issuer, Some(personal)),
+            "tid mismatch"
+        );
+        assert!(!microsoft.accepts_issuer(&issuer, None), "tid required");
+        assert!(!microsoft.accepts_issuer(
+            "https://login.microsoftonline.com/common/v2.0",
+            Some("common")
+        ));
+        assert!(!microsoft.accepts_issuer(
+            "https://sts.windows.net/72f988bf-86f1-41af-91ab-2d7cd011db47/",
+            Some(organization)
+        ));
+        assert!(!microsoft.trusts_email_verification());
+        assert_eq!(
+            microsoft.tenant(Some(organization.to_owned())).as_deref(),
+            Some(organization)
+        );
+    }
+
+    #[test]
+    fn guids_are_canonical_hex_groups() {
+        assert!(is_guid("9188040d-6c67-4c5b-b112-36a304b66dad"));
+        assert!(!is_guid("9188040d6c674c5bb11236a304b66dad"));
+        assert!(!is_guid("9188040d-6c67-4c5b-b112-36a304b66daz"));
+        assert!(!is_guid("organizations"));
     }
 }

@@ -216,6 +216,7 @@ async fn token(
 }
 
 struct Harness {
+    provider: Provider,
     idp: FakeIdp,
     service: Arc<DefaultOidcService>,
     identities: Arc<FakeIdentityStore>,
@@ -224,20 +225,38 @@ struct Harness {
 }
 
 async fn harness_with(identities: FakeIdentityStore, sessions: FakeSessions) -> Harness {
+    harness_for(Provider::Google, identities, sessions).await
+}
+
+async fn harness_for(
+    provider: Provider,
+    identities: FakeIdentityStore,
+    sessions: FakeSessions,
+) -> Harness {
     let idp = FakeIdp::start().await;
     let identities = Arc::new(identities);
     let sessions = Arc::new(sessions);
     let transactions = Arc::new(FakeTransactions::default());
-    let service = Arc::new(DefaultOidcService::new(
-        &OAuthSettings {
+    let settings = match provider {
+        Provider::Google => OAuthSettings {
             google: Some(idp.settings()),
+            microsoft: None,
         },
+        // For Microsoft the configured issuer is the authority.
+        Provider::Microsoft => OAuthSettings {
+            google: None,
+            microsoft: Some(idp.settings()),
+        },
+    };
+    let service = Arc::new(DefaultOidcService::new(
+        &settings,
         OidcHttp::new(true),
         transactions.clone(),
         identities.clone(),
         sessions.clone(),
     ));
     Harness {
+        provider,
         idp,
         service,
         identities,
@@ -256,17 +275,18 @@ impl Harness {
     async fn sign_in(&self, overrides: Value) -> CallbackOutcome {
         let started = self
             .service
-            .start(Provider::Google, Intent::SignIn)
+            .start(self.provider, Intent::SignIn)
             .await
             .unwrap();
         let (code, state) = self.idp.authorize(&started.authorization_url, overrides);
         self.service
             .callback(
-                Provider::Google,
+                self.provider,
                 CallbackParams {
                     code: Some(code),
                     state: Some(state),
                     error: None,
+                    error_description: None,
                 },
                 Some(started.binding),
             )
@@ -405,6 +425,7 @@ async fn callbacks_must_be_bound_fresh_and_unused() {
         code: Some(code.to_owned()),
         state: Some(state.to_owned()),
         error: None,
+        error_description: None,
     };
 
     // Another browser (no or a different binding cookie) cannot finish it, and
@@ -466,6 +487,7 @@ async fn a_wrong_pkce_verifier_is_refused_by_the_provider() {
                 code: Some(code),
                 state: Some(state),
                 error: None,
+                error_description: None,
             },
             Some(started.binding),
         )
@@ -496,6 +518,7 @@ async fn denied_consent_is_reported_without_a_token_request() {
                 code: None,
                 state: Some(state),
                 error: Some("access_denied".to_owned()),
+                error_description: None,
             },
             Some(started.binding),
         )
@@ -531,6 +554,210 @@ async fn datastore_outages_fail_closed() {
         h.sign_in(json!({})).await,
         CallbackOutcome::Unavailable
     ));
+}
+
+/// Microsoft's multi-tenant sign-in.
+mod microsoft {
+    use super::*;
+
+    const PERSONAL: &str = "9188040d-6c67-4c5b-b112-36a304b66dad";
+    const ORGANIZATION: &str = "72f988bf-86f1-41af-91ab-2d7cd011db47";
+
+    async fn harness_with(identities: FakeIdentityStore) -> Harness {
+        harness_for(Provider::Microsoft, identities, FakeSessions::default()).await
+    }
+
+    /// Claims for a user in `tenant`, issued by that tenant.
+    fn tenant_claims(h: &Harness, tenant: &str, extra: Value) -> Value {
+        let mut claims = json!({
+            "iss": format!("{}/{tenant}/v2.0", h.idp.settings().issuer),
+            "tid": tenant,
+            "sub": format!("ms-subject-{tenant}"),
+        });
+        for (key, value) in extra.as_object().unwrap() {
+            claims[key] = value.clone();
+        }
+        claims
+    }
+
+    fn link_key(tenant: &str) -> (IdentityProvider, String) {
+        (IdentityProvider::Microsoft, format!("ms-subject-{tenant}"))
+    }
+
+    #[tokio::test]
+    async fn personal_and_organization_accounts_sign_in_with_their_tenant() {
+        let h = harness_with(FakeIdentityStore::default()).await;
+        for (tenant, email) in [
+            (PERSONAL, "ada@outlook.com"),
+            (ORGANIZATION, "ada@contoso.com"),
+        ] {
+            let outcome = h
+                .sign_in(tenant_claims(&h, tenant, json!({"email": email})))
+                .await;
+            assert_signed_in(&outcome);
+            assert_eq!(
+                h.identities.tenants.lock().unwrap()[&link_key(tenant)].as_deref(),
+                Some(tenant)
+            );
+        }
+        // Microsoft's email claim is not trusted as verified.
+        let all_unverified = h
+            .identities
+            .accounts
+            .lock()
+            .unwrap()
+            .values()
+            .all(|(account, _)| account.status == AccountStatus::Unverified);
+        assert!(all_unverified);
+
+        // Return login matches (MICROSOFT, sub), whatever the email now says.
+        assert_signed_in(
+            &h.sign_in(tenant_claims(
+                &h,
+                PERSONAL,
+                json!({"email": "new@outlook.com"}),
+            ))
+            .await,
+        );
+        assert_eq!(h.account_count(), 2);
+    }
+
+    #[tokio::test]
+    async fn issuer_and_tenant_must_agree() {
+        let cases = [
+            // Issued by another tenant than the token claims.
+            json!({"tid": PERSONAL, "iss": format!("{{base}}/{ORGANIZATION}/v2.0")}),
+            // No tenant at all.
+            json!({"tid": null, "iss": format!("{{base}}/{ORGANIZATION}/v2.0")}),
+            // A tenant alias rather than a GUID.
+            json!({"tid": "common", "iss": "{base}/common/v2.0"}),
+            // The v1 issuer format.
+            json!({"tid": ORGANIZATION, "iss": format!("https://sts.windows.net/{ORGANIZATION}/")}),
+        ];
+        for case in cases {
+            let h = harness_with(FakeIdentityStore::default()).await;
+            let base = h.idp.settings().issuer;
+            let mut claims = tenant_claims(&h, ORGANIZATION, json!({}));
+            for (key, value) in case.as_object().unwrap() {
+                claims[key] = match value.as_str() {
+                    Some(text) => json!(text.replace("{base}", &base)),
+                    None => value.clone(),
+                };
+            }
+            let outcome = h.sign_in(claims).await;
+            assert!(
+                matches!(outcome, CallbackOutcome::Failed),
+                "{case}: {outcome:?}"
+            );
+            assert_eq!(h.account_count(), 0);
+        }
+    }
+
+    #[tokio::test]
+    async fn an_existing_email_is_a_conflict_not_a_merge() {
+        let identities = FakeIdentityStore::default();
+        identities.insert(
+            "ada@contoso.com",
+            AccountStatus::Active,
+            Role::Student,
+            None,
+        );
+        let h = harness_with(identities).await;
+        let outcome = h
+            .sign_in(tenant_claims(
+                &h,
+                ORGANIZATION,
+                json!({"email": "Ada@Contoso.com"}),
+            ))
+            .await;
+        assert!(matches!(outcome, CallbackOutcome::Conflict), "{outcome:?}");
+        assert!(h.identities.identities.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn tenant_policy_errors_are_reported_as_unsupported_tenant() {
+        let h = harness_with(FakeIdentityStore::default()).await;
+        for (error, description, expected) in [
+            (
+                "access_denied",
+                "AADSTS50020: User account from identity provider does not exist in tenant.",
+                "unsupported_tenant",
+            ),
+            (
+                "invalid_request",
+                "AADSTS90072: guest not allowed",
+                "unsupported_tenant",
+            ),
+            (
+                "access_denied",
+                "AADSTS65004: User declined to consent",
+                "denied",
+            ),
+            ("server_error", "", "failed"),
+        ] {
+            let started = h
+                .service
+                .start(Provider::Microsoft, Intent::SignIn)
+                .await
+                .unwrap();
+            let state = started
+                .authorization_url
+                .query_pairs()
+                .find(|(name, _)| name == "state")
+                .unwrap()
+                .1
+                .into_owned();
+            let outcome = h
+                .service
+                .callback(
+                    Provider::Microsoft,
+                    CallbackParams {
+                        code: None,
+                        state: Some(state),
+                        error: Some(error.to_owned()),
+                        error_description: Some(description.to_owned()),
+                    },
+                    Some(started.binding),
+                )
+                .await;
+            assert_eq!(outcome.code(), expected, "{error} {description}");
+        }
+        assert_eq!(h.idp.state.token_hits.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn a_google_transaction_cannot_complete_a_microsoft_callback() {
+        let h = harness_with(FakeIdentityStore::default()).await;
+        let started = h
+            .service
+            .start(Provider::Microsoft, Intent::SignIn)
+            .await
+            .unwrap();
+        let (code, state) = h.idp.authorize(
+            &started.authorization_url,
+            tenant_claims(&h, PERSONAL, json!({})),
+        );
+        h.transactions
+            .pending
+            .lock()
+            .unwrap()
+            .get_mut(&state)
+            .unwrap()
+            .provider = "google".to_owned();
+        let outcome = h
+            .service
+            .callback(
+                Provider::Microsoft,
+                CallbackParams {
+                    code: Some(code),
+                    state: Some(state),
+                    ..CallbackParams::default()
+                },
+                Some(started.binding),
+            )
+            .await;
+        assert!(matches!(outcome, CallbackOutcome::Failed), "{outcome:?}");
+    }
 }
 
 /// Router-level checks: CSRF on start, the binding cookie, and the redirect.

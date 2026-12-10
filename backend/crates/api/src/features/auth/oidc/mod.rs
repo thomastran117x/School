@@ -1,5 +1,10 @@
 //! OpenID Connect sign-in (AUTH-08 Google, AUTH-09 Microsoft).
 //!
+//! Microsoft uses the multi-tenant `common` endpoints, so personal accounts and
+//! work or school accounts from any tenant can sign in. Each token's issuer must
+//! be `{authority}/{tid}/v2.0` for its own GUID `tid`, and the `tid` is stored
+//! with the identity. Microsoft's `email` claim is not treated as verified.
+//!
 //! The flow is authorization code + PKCE (S256), with a nonce and a browser
 //! binding cookie:
 //!

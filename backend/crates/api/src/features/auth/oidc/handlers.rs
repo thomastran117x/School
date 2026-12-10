@@ -153,6 +153,7 @@ fn parse_params(query: Option<&str>) -> CallbackParams {
             "code" => &mut params.code,
             "state" => &mut params.state,
             "error" => &mut params.error,
+            "error_description" => &mut params.error_description,
             _ => continue,
         };
         *slot = if seen.insert(name.clone().into_owned()) {

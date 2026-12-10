@@ -51,6 +51,9 @@ pub(crate) struct CallbackParams {
     pub state: Option<String>,
     /// OAuth error code, when the provider refused.
     pub error: Option<String>,
+    /// Provider error detail. Only scanned for known tenant-policy codes; never
+    /// logged or shown.
+    pub error_description: Option<String>,
 }
 
 #[derive(Debug)]
@@ -70,6 +73,8 @@ pub(crate) enum CallbackOutcome {
     EmailRequired,
     /// The linked account may not sign in.
     AccountUnavailable,
+    /// The user's organization does not allow this application.
+    UnsupportedTenant,
     /// A datastore was unavailable; try again.
     Unavailable,
 }
@@ -85,6 +90,7 @@ impl CallbackOutcome {
             Self::Conflict => "conflict",
             Self::EmailRequired => "email_required",
             Self::AccountUnavailable => "account_unavailable",
+            Self::UnsupportedTenant => "unsupported_tenant",
             Self::Unavailable => "unavailable",
         }
     }
@@ -140,7 +146,10 @@ impl DefaultOidcService {
         sessions: Arc<dyn RefreshSessionStore>,
     ) -> Self {
         let mut providers = HashMap::new();
-        for (provider, configured) in [(Provider::Google, &settings.google)] {
+        for (provider, configured) in [
+            (Provider::Google, &settings.google),
+            (Provider::Microsoft, &settings.microsoft),
+        ] {
             if let Some(client) = configured {
                 providers.insert(
                     provider,
@@ -206,13 +215,10 @@ impl DefaultOidcService {
                 provider = provider.slug(),
                 "provider returned an authorization error"
             );
-            return Err(match error.as_str() {
-                "access_denied"
-                | "consent_required"
-                | "interaction_required"
-                | "login_required" => CallbackOutcome::Denied,
-                _ => CallbackOutcome::Failed,
-            });
+            return Err(authorization_error(
+                &error,
+                params.error_description.as_deref().unwrap_or_default(),
+            ));
         }
         let code = params.code.ok_or_else(|| reject("missing_code"))?;
         let id_token = self
@@ -273,7 +279,7 @@ impl DefaultOidcService {
                 FederatedIdentity {
                     provider: stored,
                     subject: identity.subject.clone(),
-                    tenant_id: None,
+                    tenant_id: identity.tenant_id.clone(),
                     email_verified: identity.email_verified,
                 },
             )
@@ -324,6 +330,27 @@ impl DefaultOidcService {
             }
             Err(_) => CallbackOutcome::Unavailable,
         }
+    }
+}
+
+/// Maps a provider's authorization error to an outcome.
+///
+/// Microsoft reports a tenant that blocks the application (or a guest account
+/// that is not in the tenant) through `AADSTS` codes in the description.
+fn authorization_error(error: &str, description: &str) -> CallbackOutcome {
+    const TENANT_POLICY_CODES: [&str; 4] =
+        ["AADSTS50020", "AADSTS50177", "AADSTS50194", "AADSTS90072"];
+    if TENANT_POLICY_CODES
+        .iter()
+        .any(|code| description.contains(code))
+    {
+        return CallbackOutcome::UnsupportedTenant;
+    }
+    match error {
+        "access_denied" | "consent_required" | "interaction_required" | "login_required" => {
+            CallbackOutcome::Denied
+        }
+        _ => CallbackOutcome::Failed,
     }
 }
 

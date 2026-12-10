@@ -163,8 +163,13 @@ async fn serve(settings: config::Settings) -> anyhow::Result<()> {
         identities.clone(),
         refresh_sessions.clone(),
     ));
-    if settings.oauth.google.is_some() {
-        tracing::info!(provider = "google", "OpenID Connect provider enabled");
+    for (provider, configured) in [
+        ("google", settings.oauth.google.is_some()),
+        ("microsoft", settings.oauth.microsoft.is_some()),
+    ] {
+        if configured {
+            tracing::info!(provider, "OpenID Connect provider enabled");
+        }
     }
     let users = Arc::new(DefaultUserService::new(identities));
     let course_cache = Arc::new(CourseCache::new(

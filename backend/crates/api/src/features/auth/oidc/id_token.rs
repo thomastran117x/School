@@ -30,6 +30,7 @@ struct Claims {
     email_verified: Option<bool>,
     name: Option<String>,
     auth_time: Option<i64>,
+    tid: Option<String>,
 }
 
 /// Accepts `true` or `"true"`: some providers send booleans as strings.
@@ -54,6 +55,8 @@ fn flexible_bool<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Option<bo
 pub(crate) struct VerifiedIdentity {
     /// The provider's immutable subject (`sub`).
     pub subject: String,
+    /// Microsoft tenant (`tid`); `None` for other providers.
+    pub tenant_id: Option<String>,
     /// Email address claim, if any.
     pub email: Option<String>,
     /// Whether the provider vouches for the email address.
@@ -141,7 +144,7 @@ pub(crate) async fn verify(
         .map_err(|_| TokenRejection::Invalid)?
         .claims;
 
-    if !config.accepts_issuer(&claims.iss) {
+    if !config.accepts_issuer(&claims.iss, claims.tid.as_deref()) {
         return Err(TokenRejection::Issuer);
     }
     let now = SystemTime::now()
@@ -164,8 +167,10 @@ pub(crate) async fn verify(
     }
     Ok(VerifiedIdentity {
         subject: claims.sub,
+        tenant_id: config.tenant(claims.tid),
         email: claims.email.filter(|email| !email.trim().is_empty()),
-        email_verified: claims.email_verified.unwrap_or(false),
+        email_verified: config.trusts_email_verification()
+            && claims.email_verified.unwrap_or(false),
         name: claims.name.filter(|name| !name.trim().is_empty()),
         auth_time: claims.auth_time,
     })

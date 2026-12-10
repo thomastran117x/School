@@ -86,12 +86,17 @@ pub struct Settings {
 
 /// Production Google OpenID Connect issuer.
 pub const GOOGLE_ISSUER: &str = "https://accounts.google.com";
+/// Microsoft identity platform authority.
+pub const MICROSOFT_AUTHORITY: &str = "https://login.microsoftonline.com";
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 /// Configured OpenID Connect providers.
 pub struct OAuthSettings {
     /// Google sign-in, when `OAUTH_GOOGLE_*` is configured.
     pub google: Option<OidcClientSettings>,
+    /// Microsoft sign-in (personal and work or school accounts), when
+    /// `OAUTH_MICROSOFT_*` is configured.
+    pub microsoft: Option<OidcClientSettings>,
 }
 
 #[derive(Clone, PartialEq, Eq)]
@@ -105,7 +110,8 @@ pub struct OidcClientSettings {
     pub client_secret: String,
     /// Exact callback URL registered with the provider.
     pub redirect_uri: Url,
-    /// Expected ID-token issuer.
+    /// Expected ID-token issuer. For Microsoft this is the authority, and each
+    /// token's issuer must be `{authority}/{tid}/v2.0`.
     pub issuer: String,
     /// Authorization endpoint the browser is sent to.
     pub authorization_url: Url,
@@ -824,31 +830,12 @@ impl Settings {
             },
             frontend_base_url: frontend_base_url(&get, environment)?,
             oauth: OAuthSettings {
-                google: oidc_client(
-                    &get,
-                    environment,
-                    &OidcKeys {
-                        client_id: "OAUTH_GOOGLE_CLIENT_ID",
-                        client_secret: "OAUTH_GOOGLE_CLIENT_SECRET",
-                        redirect_uri: "OAUTH_GOOGLE_REDIRECT_URI",
-                        issuer: ("OAUTH_GOOGLE_ISSUER", GOOGLE_ISSUER),
-                        authorization_url: (
-                            "OAUTH_GOOGLE_AUTHORIZATION_URL",
-                            "https://accounts.google.com/o/oauth2/v2/auth",
-                        ),
-                        token_url: (
-                            "OAUTH_GOOGLE_TOKEN_URL",
-                            "https://oauth2.googleapis.com/token",
-                        ),
-                        jwks_url: (
-                            "OAUTH_GOOGLE_JWKS_URL",
-                            "https://www.googleapis.com/oauth2/v3/certs",
-                        ),
-                    },
-                )?,
+                google: google_client(&get, environment)?,
+                microsoft: microsoft_client(&get, environment)?,
             },
         };
-        if settings.oauth.google.is_some() && settings.frontend_base_url.is_none() {
+        let any_provider = settings.oauth.google.is_some() || settings.oauth.microsoft.is_some();
+        if any_provider && settings.frontend_base_url.is_none() {
             return Err(ConfigError::OAuthRequiresFrontend);
         }
 
@@ -1199,65 +1186,137 @@ fn mail_settings(
     })
 }
 
-/// Environment variable names, and endpoint defaults, of one OIDC provider.
-struct OidcKeys {
-    client_id: &'static str,
-    client_secret: &'static str,
-    redirect_uri: &'static str,
-    issuer: (&'static str, &'static str),
-    authorization_url: (&'static str, &'static str),
-    token_url: (&'static str, &'static str),
-    jwks_url: (&'static str, &'static str),
+/// Parses an OAuth URL; it must be HTTPS outside development and carry no
+/// fragment or credentials.
+fn oauth_url(environment: Environment, key: &'static str, value: &str) -> Result<Url, ConfigError> {
+    let url = validate_url_scheme(key, value, &["http", "https"])?;
+    if url.scheme() != "https" && environment != Environment::Development {
+        return Err(ConfigError::InsecureOAuthUrl(key));
+    }
+    if url.fragment().is_some() || !url.username().is_empty() || url.password().is_some() {
+        return Err(ConfigError::InvalidUrl(key));
+    }
+    Ok(url)
 }
 
-/// Parses one OpenID Connect client registration.
+/// A provider's client id, secret and redirect URI.
+struct OidcRegistration {
+    client_id: String,
+    client_secret: String,
+    redirect_uri: Url,
+}
+
+/// Parses a provider's client registration from `<prefix>_CLIENT_ID`,
+/// `_CLIENT_SECRET` and `_REDIRECT_URI`.
 ///
-/// The provider is disabled when its client id, secret and redirect URI are all
-/// unset; setting only some is an error. Every URL must be HTTPS outside
-/// development, so a typo cannot send codes or secrets in plain text.
-fn oidc_client(
+/// The provider is disabled when all three are unset; setting only some is an
+/// error. The redirect URI must be HTTPS outside development, with no query.
+fn oidc_registration(
     get: &impl Fn(&str) -> Option<String>,
     environment: Environment,
-    keys: &OidcKeys,
-) -> Result<Option<OidcClientSettings>, ConfigError> {
-    let client_id = non_empty(get(keys.client_id));
-    let client_secret = non_empty(get(keys.client_secret));
-    let redirect_uri = non_empty(get(keys.redirect_uri));
-    let (Some(client_id), Some(client_secret), Some(redirect_uri)) = (
-        client_id.clone(),
-        client_secret.clone(),
-        redirect_uri.clone(),
-    ) else {
-        if client_id.is_some() || client_secret.is_some() || redirect_uri.is_some() {
-            return Err(ConfigError::IncompleteOAuthClient(keys.client_id));
+    keys: [&'static str; 3],
+) -> Result<Option<OidcRegistration>, ConfigError> {
+    let [id_key, secret_key, redirect_key] = keys;
+    let values = (
+        non_empty(get(id_key)),
+        non_empty(get(secret_key)),
+        non_empty(get(redirect_key)),
+    );
+    let (Some(client_id), Some(client_secret), Some(redirect_uri)) = values.clone() else {
+        if values.0.is_some() || values.1.is_some() || values.2.is_some() {
+            return Err(ConfigError::IncompleteOAuthClient(id_key));
         }
         return Ok(None);
     };
-    let secure_url = |key: &'static str, value: &str| -> Result<Url, ConfigError> {
-        let url = validate_url_scheme(key, value, &["http", "https"])?;
-        if url.scheme() != "https" && environment != Environment::Development {
-            return Err(ConfigError::InsecureOAuthUrl(key));
-        }
-        if url.fragment().is_some() || !url.username().is_empty() || url.password().is_some() {
-            return Err(ConfigError::InvalidUrl(key));
-        }
-        Ok(url)
-    };
-    let endpoint = |(key, default): (&'static str, &'static str)| {
-        secure_url(key, &optional(get, key, default))
-    };
-    let redirect_uri = secure_url(keys.redirect_uri, &redirect_uri)?;
+    let redirect_uri = oauth_url(environment, redirect_key, &redirect_uri)?;
     if redirect_uri.query().is_some() {
-        return Err(ConfigError::InvalidUrl(keys.redirect_uri));
+        return Err(ConfigError::InvalidUrl(redirect_key));
     }
-    Ok(Some(OidcClientSettings {
+    Ok(Some(OidcRegistration {
         client_id,
         client_secret,
         redirect_uri,
-        issuer: optional(get, keys.issuer.0, keys.issuer.1),
-        authorization_url: endpoint(keys.authorization_url)?,
-        token_url: endpoint(keys.token_url)?,
-        jwks_url: endpoint(keys.jwks_url)?,
+    }))
+}
+
+/// Parses Google sign-in. Endpoints default to Google's production values and
+/// may be overridden for tests.
+fn google_client(
+    get: &impl Fn(&str) -> Option<String>,
+    environment: Environment,
+) -> Result<Option<OidcClientSettings>, ConfigError> {
+    let Some(registration) = oidc_registration(
+        get,
+        environment,
+        [
+            "OAUTH_GOOGLE_CLIENT_ID",
+            "OAUTH_GOOGLE_CLIENT_SECRET",
+            "OAUTH_GOOGLE_REDIRECT_URI",
+        ],
+    )?
+    else {
+        return Ok(None);
+    };
+    let endpoint = |key: &'static str, default: &str| {
+        oauth_url(environment, key, &optional(get, key, default))
+    };
+    Ok(Some(OidcClientSettings {
+        client_id: registration.client_id,
+        client_secret: registration.client_secret,
+        redirect_uri: registration.redirect_uri,
+        issuer: optional(get, "OAUTH_GOOGLE_ISSUER", GOOGLE_ISSUER),
+        authorization_url: endpoint(
+            "OAUTH_GOOGLE_AUTHORIZATION_URL",
+            "https://accounts.google.com/o/oauth2/v2/auth",
+        )?,
+        token_url: endpoint(
+            "OAUTH_GOOGLE_TOKEN_URL",
+            "https://oauth2.googleapis.com/token",
+        )?,
+        jwks_url: endpoint(
+            "OAUTH_GOOGLE_JWKS_URL",
+            "https://www.googleapis.com/oauth2/v3/certs",
+        )?,
+    }))
+}
+
+/// Parses Microsoft sign-in on the multi-tenant `common` endpoints.
+///
+/// Every URL derives from `OAUTH_MICROSOFT_AUTHORITY` (the Microsoft identity
+/// platform by default). The stored `issuer` is the authority; the expected
+/// issuer of each token is `{authority}/{tid}/v2.0` for the token's own tenant.
+fn microsoft_client(
+    get: &impl Fn(&str) -> Option<String>,
+    environment: Environment,
+) -> Result<Option<OidcClientSettings>, ConfigError> {
+    let Some(registration) = oidc_registration(
+        get,
+        environment,
+        [
+            "OAUTH_MICROSOFT_CLIENT_ID",
+            "OAUTH_MICROSOFT_CLIENT_SECRET",
+            "OAUTH_MICROSOFT_REDIRECT_URI",
+        ],
+    )?
+    else {
+        return Ok(None);
+    };
+    let key = "OAUTH_MICROSOFT_AUTHORITY";
+    let authority = optional(get, key, MICROSOFT_AUTHORITY);
+    let authority = authority.trim_end_matches('/');
+    let parsed = oauth_url(environment, key, authority)?;
+    if parsed.query().is_some() {
+        return Err(ConfigError::InvalidUrl(key));
+    }
+    let endpoint = |path: &str| oauth_url(environment, key, &format!("{authority}{path}"));
+    Ok(Some(OidcClientSettings {
+        client_id: registration.client_id,
+        client_secret: registration.client_secret,
+        redirect_uri: registration.redirect_uri,
+        issuer: authority.to_owned(),
+        authorization_url: endpoint("/common/oauth2/v2.0/authorize")?,
+        token_url: endpoint("/common/oauth2/v2.0/token")?,
+        jwks_url: endpoint("/common/discovery/v2.0/keys")?,
     }))
 }
 
@@ -2424,6 +2483,60 @@ mod tests {
         assert!(
             with(&insecure).is_ok(),
             "plain HTTP is allowed in development"
+        );
+    }
+
+    #[test]
+    fn microsoft_endpoints_derive_from_the_authority() {
+        let with = |extra: &[(&'static str, &'static str)]| {
+            let mut values = required_values();
+            values.extend_from_slice(extra);
+            settings(&values)
+        };
+        let microsoft = [
+            ("OAUTH_MICROSOFT_CLIENT_ID", "app-id"),
+            ("OAUTH_MICROSOFT_CLIENT_SECRET", "ms-secret-value"),
+            (
+                "OAUTH_MICROSOFT_REDIRECT_URI",
+                "https://api.example.edu/api/auth/oauth/microsoft/callback",
+            ),
+            ("FRONTEND_BASE_URL", "https://school.example.edu"),
+        ];
+        let loaded = with(&microsoft).unwrap().oauth.microsoft.unwrap();
+        assert_eq!(loaded.issuer, MICROSOFT_AUTHORITY);
+        assert_eq!(
+            loaded.authorization_url.as_str(),
+            "https://login.microsoftonline.com/common/oauth2/v2.0/authorize"
+        );
+        assert_eq!(
+            loaded.token_url.as_str(),
+            "https://login.microsoftonline.com/common/oauth2/v2.0/token"
+        );
+        assert_eq!(
+            loaded.jwks_url.as_str(),
+            "https://login.microsoftonline.com/common/discovery/v2.0/keys"
+        );
+        assert!(!format!("{loaded:?}").contains("ms-secret-value"));
+
+        let mut custom = microsoft.to_vec();
+        custom.push(("OAUTH_MICROSOFT_AUTHORITY", "http://127.0.0.1:9/"));
+        assert_eq!(
+            with(&custom).err(),
+            Some(ConfigError::InsecureOAuthUrl("OAUTH_MICROSOFT_AUTHORITY"))
+        );
+        custom.extend([
+            ("APP_ENV", "development"),
+            ("FRONTEND_BASE_URL", "http://localhost:3040"),
+        ]);
+        let local = with(&custom).unwrap().oauth.microsoft.unwrap();
+        assert_eq!(local.issuer, "http://127.0.0.1:9");
+        assert_eq!(
+            local.token_url.as_str(),
+            "http://127.0.0.1:9/common/oauth2/v2.0/token"
+        );
+        assert_eq!(
+            with(&microsoft[..3]).err(),
+            Some(ConfigError::OAuthRequiresFrontend)
         );
     }
 }
