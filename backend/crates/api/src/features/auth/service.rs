@@ -517,6 +517,25 @@ pub(crate) mod tests {
             Ok(FederatedSignup::Created(id))
         }
 
+        async fn update_display_name(
+            &self,
+            id: Uuid,
+            display_name: String,
+        ) -> Result<Option<UserAccount>, IdentityStoreError> {
+            if self.unavailable {
+                return Err(IdentityStoreError::Unavailable);
+            }
+            let mut accounts = self.accounts.lock().unwrap();
+            let Some((account, _)) = accounts
+                .values_mut()
+                .find(|(account, _)| account.id == id && account.can_sign_in())
+            else {
+                return Ok(None);
+            };
+            account.display_name = display_name;
+            Ok(Some(account.clone()))
+        }
+
         async fn mark_email_verified(&self, id: Uuid) -> Result<bool, IdentityStoreError> {
             if self.unavailable {
                 return Err(IdentityStoreError::Unavailable);

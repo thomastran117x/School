@@ -179,6 +179,14 @@ pub trait IdentityStore: Send + Sync {
         identity: FederatedIdentity,
     ) -> Result<FederatedSignup, IdentityStoreError>;
 
+    /// Sets the display name of an account that may sign in and returns its new
+    /// state, or `None` (writing nothing) when it is missing or closed.
+    async fn update_display_name(
+        &self,
+        id: Uuid,
+        display_name: String,
+    ) -> Result<Option<UserAccount>, IdentityStoreError>;
+
     /// Moves an `UNVERIFIED` account to `ACTIVE` and records the verification time.
     ///
     /// Returns whether the account changed; an account in any other state is left
@@ -286,6 +294,34 @@ impl IdentityStore for MySqlIdentityStore {
             .run(move |db| Box::pin(create_federated_student(db, account, identity)))
             .await
             .map_err(|error| unavailable("create_federated_student", &error))
+    }
+
+    async fn update_display_name(
+        &self,
+        id: Uuid,
+        display_name: String,
+    ) -> Result<Option<UserAccount>, IdentityStoreError> {
+        self.database
+            .run(move |db| {
+                Box::pin(async move {
+                    // Conditional on a live state, so a closed account is never edited.
+                    // The row is then re-read: MySQL reports an unchanged value as
+                    // zero affected rows, which says nothing about the account.
+                    user::Entity::update_many()
+                        .col_expr(user::Column::DisplayName, Expr::value(display_name))
+                        .filter(user::Column::Id.eq(id))
+                        .filter(
+                            user::Column::AccountStatus
+                                .is_in([AccountStatus::Unverified, AccountStatus::Active]),
+                        )
+                        .exec(db)
+                        .await?;
+                    user::Entity::find_by_id(id).one(db).await
+                })
+            })
+            .await
+            .map(|user| user.map(UserAccount::from).filter(UserAccount::can_sign_in))
+            .map_err(|error| unavailable("update_display_name", &error))
     }
 
     async fn mark_email_verified(&self, id: Uuid) -> Result<bool, IdentityStoreError> {
@@ -961,6 +997,55 @@ mod tests {
                 FederatedSignup::InvalidIdentity,
                 "only Microsoft identities carry a tenant"
             );
+        }
+
+        #[tokio::test]
+        #[ignore = "requires the integration-test MySQL instance (DATABASE_URL)"]
+        async fn display_names_change_only_on_live_accounts() {
+            let client = client().await;
+            let store = MySqlIdentityStore::new(client.clone());
+            let id = create(&store).await;
+
+            let updated = store
+                .update_display_name(id, "Ada L.".to_owned())
+                .await
+                .unwrap()
+                .expect("a live account is updated");
+            assert_eq!(updated.display_name, "Ada L.");
+            let same = store
+                .update_display_name(id, "Ada L.".to_owned())
+                .await
+                .unwrap();
+            assert!(same.is_some(), "an unchanged value is still a success");
+
+            client
+                .run(move |db| {
+                    Box::pin(async move {
+                        user::Entity::update_many()
+                            .col_expr(
+                                user::Column::AccountStatus,
+                                Expr::value(AccountStatus::Disabled.into_value()),
+                            )
+                            .filter(user::Column::Id.eq(id))
+                            .exec(db)
+                            .await
+                    })
+                })
+                .await
+                .unwrap();
+            assert!(
+                store
+                    .update_display_name(id, "Changed".to_owned())
+                    .await
+                    .unwrap()
+                    .is_none()
+            );
+            let row = client
+                .run(move |db| Box::pin(user::Entity::find_by_id(id).one(db)))
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(row.display_name, "Ada L.", "a closed account is not edited");
         }
     }
 }

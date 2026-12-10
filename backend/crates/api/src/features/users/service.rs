@@ -53,6 +53,25 @@ pub trait UserService: Send + Sync {
     /// Fails with [`UserError::NotFound`] when the account is missing or may
     /// not sign in, so a still-valid access token cannot read a closed account.
     async fn current_user(&self, user_id: Uuid) -> Result<UserAccount, UserError>;
+
+    /// Applies `update` to the signed-in user's own profile and returns the
+    /// updated account.
+    ///
+    /// Only allow-listed fields exist on [`ProfileUpdate`]; role, status, email,
+    /// credentials and linked identities cannot be changed here. Fails with
+    /// [`UserError::NotFound`] when the account is missing or closed.
+    async fn update_profile(
+        &self,
+        user_id: Uuid,
+        update: ProfileUpdate,
+    ) -> Result<UserAccount, UserError>;
+}
+
+/// The editable profile fields. `None` leaves a field unchanged.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ProfileUpdate {
+    /// New display name, already trimmed and validated.
+    pub display_name: Option<String>,
 }
 
 /// [`UserService`] over the identity store.
@@ -75,6 +94,23 @@ impl UserService for DefaultUserService {
             .await?
             .filter(UserAccount::can_sign_in)
             .ok_or(UserError::NotFound)
+    }
+
+    async fn update_profile(
+        &self,
+        user_id: Uuid,
+        update: ProfileUpdate,
+    ) -> Result<UserAccount, UserError> {
+        let Some(display_name) = update.display_name else {
+            return self.current_user(user_id).await;
+        };
+        let account = self
+            .identities
+            .update_display_name(user_id, display_name)
+            .await?
+            .ok_or(UserError::NotFound)?;
+        tracing::info!(%user_id, "profile updated");
+        Ok(account)
     }
 }
 
@@ -151,5 +187,62 @@ mod tests {
             AppError::from(UserError::Unavailable),
             AppError::DependencyUnavailable
         ));
+    }
+
+    #[tokio::test]
+    async fn profile_updates_change_only_the_callers_display_name() {
+        let (identities, service) = service(FakeIdentityStore::default());
+        let caller = identities.insert(
+            "a@example.com",
+            AccountStatus::Unverified,
+            Role::Student,
+            None,
+        );
+        let other = identities.insert("b@example.com", AccountStatus::Active, Role::Student, None);
+
+        let updated = service
+            .update_profile(
+                caller,
+                ProfileUpdate {
+                    display_name: Some("Ada L.".to_owned()),
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(updated.display_name, "Ada L.");
+        assert_eq!(updated.role, Role::Student);
+        assert_eq!(updated.status, AccountStatus::Unverified);
+        assert_eq!(
+            service.current_user(other).await.unwrap().display_name,
+            "Ada"
+        );
+
+        let unchanged = service
+            .update_profile(caller, ProfileUpdate::default())
+            .await
+            .unwrap();
+        assert_eq!(unchanged.display_name, "Ada L.");
+    }
+
+    #[tokio::test]
+    async fn closed_accounts_cannot_update_their_profile() {
+        let (identities, service) = service(FakeIdentityStore::default());
+        let disabled = identities.insert(
+            "d@example.com",
+            AccountStatus::Disabled,
+            Role::Student,
+            None,
+        );
+        let update = ProfileUpdate {
+            display_name: Some("New".to_owned()),
+        };
+        assert_eq!(
+            service.update_profile(disabled, update.clone()).await,
+            Err(UserError::NotFound)
+        );
+        assert_eq!(
+            service.update_profile(Uuid::now_v7(), update).await,
+            Err(UserError::NotFound)
+        );
     }
 }
