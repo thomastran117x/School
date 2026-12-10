@@ -4,10 +4,12 @@
 //!   updates and deletion arrive with AUTH-11 and AUTH-12.
 //!
 //! The user id always comes from the verified access token, never from the
-//! request, so a caller can only ever read their own record.
+//! request, so a caller can only ever read their own record. Lookup and the
+//! account-lifecycle policy live in [`service::UserService`].
 
 mod handlers;
 mod models;
+pub(crate) mod service;
 
 use axum::{Router, routing::get};
 
