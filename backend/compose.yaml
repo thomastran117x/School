@@ -139,8 +139,10 @@ services:
       REDIS_TLS_MODE: ${REDIS_TLS_MODE:-disabled}
       OPENSEARCH_URL: http://opensearch:9200
       # SMTP_TLS=none is accepted only with APP_ENV=development (the Mailpit default).
-      SMTP_HOST: ${SMTP_HOST:-mailpit}
-      SMTP_PORT: ${SMTP_PORT:-1025}
+      # Like the datastore URLs, the relay address differs inside the network: SMTP_HOST and
+      # SMTP_PORT in .env are for processes run on the host, where localhost reaches Mailpit.
+      SMTP_HOST: ${CONTAINER_SMTP_HOST:-mailpit}
+      SMTP_PORT: ${CONTAINER_SMTP_PORT:-1025}
       SMTP_TLS: ${SMTP_TLS:-none}
       SMTP_USERNAME: ${SMTP_USERNAME:-}
       SMTP_PASSWORD: ${SMTP_PASSWORD:-}

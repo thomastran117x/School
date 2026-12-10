@@ -88,6 +88,7 @@ async fn run_mail_worker(settings: config::Settings) -> anyhow::Result<()> {
             consumer,
             settings.mail.max_delivery_attempts,
             settings.redis.command_timeout,
+            settings.mail.smtp_timeout,
         ),
     );
 
