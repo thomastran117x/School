@@ -217,8 +217,9 @@ impl RecoveryService for DefaultRecoveryService {
         if !self.identities.replace_password(account.id, hash).await? {
             return Err(RecoveryError::InvalidToken);
         }
-        // A sign-in with the old password between the first revocation and the
-        // update would otherwise survive the reset.
+        // Ends sessions opened with the old password since the first revocation
+        // right away. Any that this misses (Redis down, or a sign-in still in
+        // progress) carry the previous session version, so refresh refuses them.
         if self.sessions.revoke_all(&user_id).await.is_err() {
             tracing::warn!(%user_id, "could not repeat session revocation after a password reset");
         }

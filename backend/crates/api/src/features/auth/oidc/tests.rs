@@ -8,7 +8,7 @@
 use std::{
     collections::HashMap,
     sync::{
-        Arc, Mutex,
+        Arc, Mutex, OnceLock,
         atomic::{AtomicUsize, Ordering},
     },
     time::{SystemTime, UNIX_EPOCH},
@@ -48,6 +48,8 @@ use crate::{
 
 const CLIENT_ID: &str = "test-client";
 const CLIENT_SECRET: &str = "test-secret";
+/// Microsoft's tenant for personal accounts.
+const PERSONAL_TENANT: &str = "9188040d-6c67-4c5b-b112-36a304b66dad";
 const REDIRECT_URI: &str = "http://127.0.0.1/api/auth/oauth/google/callback";
 
 /// A code the fake issued, waiting for its token request.
@@ -58,6 +60,8 @@ struct Grant {
 
 #[derive(Default)]
 struct IdpState {
+    /// The fake's own origin, used in the keys' `issuer`.
+    origin: OnceLock<String>,
     grants: Mutex<HashMap<String, Grant>>,
     jwks_hits: AtomicUsize,
     token_hits: AtomicUsize,
@@ -78,6 +82,7 @@ impl FakeIdp {
             .with_state(state.clone());
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
+        state.origin.set(format!("http://{address}")).unwrap();
         tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
         Self {
             base: Url::parse(&format!("http://{address}")).unwrap(),
@@ -143,14 +148,24 @@ fn unix_now() -> i64 {
     .unwrap()
 }
 
+/// Publishes `primary` for every tenant, `consumer` for personal accounts only and
+/// `unscoped` without an issuer. All three are the same RSA key.
 async fn jwks(State(state): State<Arc<IdpState>>) -> Response {
     state.jwks_hits.fetch_add(1, Ordering::SeqCst);
+    let origin = state.origin.get().unwrap();
+    let key = |kid: &str, issuer: Option<String>| {
+        json!({
+            "kty": "RSA", "use": "sig", "alg": "RS256", "kid": kid, "issuer": issuer,
+            "n": test_keys::PRIMARY_MODULUS, "e": test_keys::EXPONENT,
+        })
+    };
     (
         [(header::CACHE_CONTROL, "public, max-age=600")],
-        Json(json!({"keys": [{
-            "kty": "RSA", "use": "sig", "alg": "RS256", "kid": "primary",
-            "n": test_keys::PRIMARY_MODULUS, "e": test_keys::EXPONENT,
-        }]})),
+        Json(json!({"keys": [
+            key("primary", Some(format!("{origin}/{{tenantid}}/v2.0"))),
+            key("consumer", Some(format!("{origin}/{PERSONAL_TENANT}/v2.0"))),
+            key("unscoped", None),
+        ]})),
     )
         .into_response()
 }
@@ -565,7 +580,7 @@ async fn datastore_outages_fail_closed() {
 mod microsoft {
     use super::*;
 
-    const PERSONAL: &str = "9188040d-6c67-4c5b-b112-36a304b66dad";
+    const PERSONAL: &str = PERSONAL_TENANT;
     const ORGANIZATION: &str = "72f988bf-86f1-41af-91ab-2d7cd011db47";
 
     async fn harness_with(identities: FakeIdentityStore) -> Harness {
@@ -656,6 +671,25 @@ mod microsoft {
             );
             assert_eq!(h.account_count(), 0);
         }
+    }
+
+    #[tokio::test]
+    async fn a_tenant_scoped_key_cannot_sign_for_another_tenant() {
+        let h = harness_with(FakeIdentityStore::default()).await;
+        for kid in ["consumer", "unscoped"] {
+            let outcome = h
+                .sign_in(tenant_claims(&h, ORGANIZATION, json!({"__kid": kid})))
+                .await;
+            assert!(
+                matches!(outcome, CallbackOutcome::Failed),
+                "{kid}: {outcome:?}"
+            );
+        }
+        assert_eq!(h.account_count(), 0);
+        assert_signed_in(
+            &h.sign_in(tenant_claims(&h, PERSONAL, json!({"__kid": "consumer"})))
+                .await,
+        );
     }
 
     #[tokio::test]

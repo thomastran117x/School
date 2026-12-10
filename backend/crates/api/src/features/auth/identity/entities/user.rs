@@ -30,6 +30,9 @@ pub struct Model {
     pub deletion_requested_at: Option<DateTime>,
     /// When the account was anonymized (UTC); set only for deleted accounts.
     pub deleted_at: Option<DateTime>,
+    /// Incremented when the password is replaced; refresh sessions opened with an
+    /// earlier value are refused.
+    pub session_version: u32,
     /// Creation time (UTC).
     pub created_at: DateTime,
     /// Last modification time (UTC).

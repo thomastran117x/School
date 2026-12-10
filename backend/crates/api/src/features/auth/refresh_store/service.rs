@@ -20,11 +20,20 @@ use async_trait::async_trait;
 pub trait RefreshSessionStore: Send + Sync {
     /// Starts a new session family for `user_id` and returns its first token.
     ///
+    /// `session_version` is the account's current
+    /// [`UserAccount::session_version`](crate::features::auth::identity::UserAccount::session_version),
+    /// read together with the credential that was checked. Every token of the
+    /// family carries it.
+    ///
     /// # Errors
     ///
     /// Returns [`RefreshStoreError::InvalidIdentifier`] for an unusable user id, or
     /// [`RefreshStoreError::Unavailable`] when Redis fails.
-    async fn issue(&self, user_id: &str) -> Result<IssuedSession, RefreshStoreError>;
+    async fn issue(
+        &self,
+        user_id: &str,
+        session_version: u32,
+    ) -> Result<IssuedSession, RefreshStoreError>;
 
     /// Spends `presented_token` and returns its successor.
     ///
@@ -89,7 +98,11 @@ impl RedisRefreshSessionStore {
 
 #[async_trait]
 impl RefreshSessionStore for RedisRefreshSessionStore {
-    async fn issue(&self, user_id: &str) -> Result<IssuedSession, RefreshStoreError> {
+    async fn issue(
+        &self,
+        user_id: &str,
+        session_version: u32,
+    ) -> Result<IssuedSession, RefreshStoreError> {
         let user_key = Key::new(KeyNamespace::UserSessions, user_id)
             .map_err(|_| RefreshStoreError::InvalidIdentifier)?;
         let family_id = uuid::Uuid::new_v4().simple().to_string();
@@ -110,6 +123,7 @@ impl RefreshSessionStore for RedisRefreshSessionStore {
                 family_id.clone(),
                 millis(token_ttl),
                 millis(self.settings.refresh_family_max_lifetime),
+                session_version.to_string(),
             ],
         )
         .await?;
@@ -118,6 +132,7 @@ impl RefreshSessionStore for RedisRefreshSessionStore {
             token,
             family_id,
             user_id: user_id.to_owned(),
+            session_version,
             expires_in: token_ttl,
         })
     }
@@ -145,15 +160,20 @@ impl RefreshSessionStore for RedisRefreshSessionStore {
                 tracing::warn!("refresh token replay detected; session family revoked");
                 Ok(RotationOutcome::ReplayDetected)
             }
-            ["rotated", user_id, family_id, ttl_ms] => {
+            ["rotated", user_id, family_id, ttl_ms, version] => {
                 let ttl_ms = ttl_ms.parse::<u64>().map_err(|_| {
                     tracing::error!("refresh rotation script returned an invalid TTL");
+                    RefreshStoreError::Unavailable
+                })?;
+                let session_version = version.parse().map_err(|_| {
+                    tracing::error!("refresh session holds an invalid session version");
                     RefreshStoreError::Unavailable
                 })?;
                 Ok(RotationOutcome::Rotated(IssuedSession {
                     token: successor,
                     family_id: family_id.to_owned(),
                     user_id: user_id.to_owned(),
+                    session_version,
                     expires_in: Duration::from_millis(ttl_ms),
                 }))
             }
@@ -263,6 +283,7 @@ mod tests {
             token: "super-secret".to_owned(),
             family_id: "f".to_owned(),
             user_id: "u".to_owned(),
+            session_version: 0,
             expires_in: Duration::from_secs(1),
         };
         assert!(!format!("{session:?}").contains("super-secret"));
@@ -274,7 +295,7 @@ mod tests {
         let token = generate_token();
 
         assert_eq!(
-            store.issue("user-1").await.unwrap_err(),
+            store.issue("user-1", 0).await.unwrap_err(),
             RefreshStoreError::Unavailable
         );
         assert_eq!(
@@ -295,7 +316,7 @@ mod tests {
     async fn rejects_invalid_user_identifiers_before_touching_redis() {
         let store = store("redis://127.0.0.1:1", Duration::from_secs(30)).await;
         assert_eq!(
-            store.issue("a:b").await.unwrap_err(),
+            store.issue("a:b", 0).await.unwrap_err(),
             RefreshStoreError::InvalidIdentifier
         );
         assert_eq!(
@@ -340,7 +361,7 @@ mod tests {
         #[ignore = "requires the integration-test Redis service"]
         async fn refresh_rotation_chain_and_replay_revokes_family() {
             let store = live_store(Duration::from_secs(30)).await;
-            let first = store.issue(&unique_user()).await.unwrap();
+            let first = store.issue(&unique_user(), 0).await.unwrap();
             let second = rotated(store.rotate(&first.token).await.unwrap());
             let third = rotated(store.rotate(&second.token).await.unwrap());
             assert_eq!(second.family_id, first.family_id);
@@ -359,9 +380,22 @@ mod tests {
 
         #[tokio::test]
         #[ignore = "requires the integration-test Redis service"]
+        async fn refresh_rotation_preserves_the_session_version() {
+            let store = live_store(Duration::from_secs(30)).await;
+            let first = store.issue(&unique_user(), 7).await.unwrap();
+            let second = rotated(store.rotate(&first.token).await.unwrap());
+            let third = rotated(store.rotate(&second.token).await.unwrap());
+            assert_eq!(
+                [first, second, third].map(|session| session.session_version),
+                [7, 7, 7]
+            );
+        }
+
+        #[tokio::test]
+        #[ignore = "requires the integration-test Redis service"]
         async fn refresh_concurrent_rotation_allows_one_spend() {
             let store = live_store(Duration::from_secs(30)).await;
-            let session = store.issue(&unique_user()).await.unwrap();
+            let session = store.issue(&unique_user(), 0).await.unwrap();
 
             let handles: Vec<_> = (0..32)
                 .map(|_| {
@@ -393,8 +427,8 @@ mod tests {
         async fn refresh_logout_revokes_only_that_session() {
             let store = live_store(Duration::from_secs(30)).await;
             let user = unique_user();
-            let phone = store.issue(&user).await.unwrap();
-            let laptop = store.issue(&user).await.unwrap();
+            let phone = store.issue(&user, 0).await.unwrap();
+            let laptop = store.issue(&user, 0).await.unwrap();
 
             store.revoke_session(&phone.token).await.unwrap();
             // Logging out twice is harmless.
@@ -413,9 +447,9 @@ mod tests {
             let store = live_store(Duration::from_secs(30)).await;
             let user = unique_user();
             let other_user = unique_user();
-            let phone = store.issue(&user).await.unwrap();
-            let laptop = store.issue(&user).await.unwrap();
-            let bystander = store.issue(&other_user).await.unwrap();
+            let phone = store.issue(&user, 0).await.unwrap();
+            let laptop = store.issue(&user, 0).await.unwrap();
+            let bystander = store.issue(&other_user, 0).await.unwrap();
 
             store.revoke_all(&user).await.unwrap();
 
@@ -429,7 +463,7 @@ mod tests {
         #[ignore = "requires the integration-test Redis service"]
         async fn refresh_tokens_expire() {
             let store = live_store(Duration::from_secs(1)).await;
-            let session = store.issue(&unique_user()).await.unwrap();
+            let session = store.issue(&unique_user(), 0).await.unwrap();
 
             tokio::time::sleep(Duration::from_millis(2200)).await;
 
