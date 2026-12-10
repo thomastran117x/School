@@ -1,4 +1,7 @@
 //! HTTP handlers for `/api/users`.
+//!
+//! Handlers extract the verified caller, call the
+//! [`UserService`](super::service::UserService) and shape the response.
 
 use axum::{
     Json,
@@ -15,19 +18,13 @@ use crate::{
 /// `GET /api/users/me`: the caller's own profile.
 ///
 /// Returns `401` when the bearer token is missing, invalid or expired, and also
-/// when the account no longer exists or may not sign in (disabled, pending
-/// deletion, deleted), so a still-valid token cannot read a closed account.
+/// when the account no longer exists or may not sign in, so a still-valid token
+/// cannot read a closed account. `503` when the identity store is down.
 pub(super) async fn me(
     State(state): State<AppState>,
     principal: AuthenticatedPrincipal,
 ) -> Result<Response, AppError> {
-    let account = state
-        .identities
-        .find_user(principal.user_id())
-        .await
-        .map_err(|_| AppError::DependencyUnavailable)?
-        .filter(|account| account.can_sign_in())
-        .ok_or(AppError::Unauthorized)?;
+    let account = state.users.current_user(principal.user_id()).await?;
     let mut response = Json(CurrentUser::from(account)).into_response();
     response
         .headers_mut()
@@ -37,8 +34,9 @@ pub(super) async fn me(
 
 #[cfg(test)]
 mod tests {
-    use std::sync::Arc;
+    use std::sync::{Arc, Mutex};
 
+    use async_trait::async_trait;
     use axum::{
         body::Body,
         http::{Request, StatusCode},
@@ -51,22 +49,42 @@ mod tests {
     use super::*;
     use crate::{
         app,
-        features::auth::{
-            identity::{AccountStatus, PasswordHash, Role},
-            service::tests::FakeIdentityStore,
+        features::{
+            auth::{
+                identity::{AccountStatus, Role, UserAccount},
+                service::tests::account,
+            },
+            users::service::{UserError, UserService},
         },
-        state::{AppState, test_support},
+        state::test_support,
     };
 
-    const HASH: &str = "$argon2id$v=19$m=19456,t=2,p=1$c2FsdHNhbHQ$aGFzaGhhc2hoYXNo";
-
-    async fn state(identities: FakeIdentityStore) -> AppState {
-        let mut state = test_support::default_state().await;
-        state.identities = Arc::new(identities);
-        state
+    /// Returns a configured outcome and records the ids it was asked for.
+    struct StubUsers {
+        outcome: Result<UserAccount, UserError>,
+        requested: Mutex<Vec<Uuid>>,
     }
 
-    async fn get_me(state: AppState, authorization: Option<String>) -> axum::response::Response {
+    impl StubUsers {
+        fn returning(outcome: Result<UserAccount, UserError>) -> Arc<Self> {
+            Arc::new(Self {
+                outcome,
+                requested: Mutex::new(Vec::new()),
+            })
+        }
+    }
+
+    #[async_trait]
+    impl UserService for StubUsers {
+        async fn current_user(&self, user_id: Uuid) -> Result<UserAccount, UserError> {
+            self.requested.lock().unwrap().push(user_id);
+            self.outcome.clone()
+        }
+    }
+
+    async fn get_me(users: Arc<StubUsers>, authorization: Option<String>) -> Response {
+        let mut state = test_support::default_state().await;
+        state.users = users;
         let mut builder = Request::builder().uri("/api/users/me");
         if let Some(value) = authorization {
             builder = builder.header(header::AUTHORIZATION, value);
@@ -77,37 +95,30 @@ mod tests {
             .unwrap()
     }
 
-    fn bearer(state: &AppState, user_id: Uuid, role: Role) -> Option<String> {
+    async fn bearer(user_id: Uuid, role: Role) -> Option<String> {
+        let state = test_support::default_state().await;
         let token = state.access_tokens.issue(user_id, role).unwrap();
         Some(format!("Bearer {}", token.token))
     }
 
-    async fn json(response: axum::response::Response) -> Value {
+    async fn json(response: Response) -> Value {
         let bytes = response.into_body().collect().await.unwrap().to_bytes();
         serde_json::from_slice(&bytes).unwrap()
     }
 
     #[tokio::test]
-    async fn returns_only_the_callers_public_profile() {
-        let identities = FakeIdentityStore::default();
-        let hash = PasswordHash::new(HASH.to_owned()).unwrap();
-        let id = identities.insert(
-            "ada@example.com",
-            AccountStatus::Unverified,
-            Role::Student,
-            Some(hash),
-        );
-        let other = identities.insert("bob@example.com", AccountStatus::Active, Role::Admin, None);
-        let state = state(identities).await;
-        let authorization = bearer(&state, id, Role::Student);
+    async fn returns_only_the_public_profile_of_the_token_subject() {
+        let account = account(AccountStatus::Unverified, Role::Student);
+        let id = account.id;
+        let users = StubUsers::returning(Ok(account));
 
-        let response = get_me(state, authorization).await;
+        let response = get_me(users.clone(), bearer(id, Role::Student).await).await;
 
         assert_eq!(response.status(), StatusCode::OK);
         assert_eq!(response.headers()[header::CACHE_CONTROL], "no-store");
+        assert_eq!(*users.requested.lock().unwrap(), [id]);
         let body = json(response).await;
         assert_eq!(body["id"], id.to_string());
-        assert_ne!(body["id"], other.to_string());
         assert_eq!(body["role"], "STUDENT");
         assert_eq!(body["email_verified"], false);
         assert_eq!(body["display_name"], "Ada");
@@ -124,36 +135,25 @@ mod tests {
                 "role"
             ]
         );
-        assert!(!body.to_string().contains("argon2"));
     }
 
     #[tokio::test]
-    async fn role_comes_from_the_database_not_the_token() {
-        let identities = FakeIdentityStore::default();
-        let id = identities.insert(
-            "ada@example.com",
-            AccountStatus::Active,
-            Role::Student,
-            None,
-        );
-        let state = state(identities).await;
-        // A token claiming ADMIN for a user the database says is a student.
-        let authorization = bearer(&state, id, Role::Admin);
-
-        let body = json(get_me(state, authorization).await).await;
-        assert_eq!(body["role"], "STUDENT");
+    async fn role_comes_from_the_service_not_the_token() {
+        let account = account(AccountStatus::Active, Role::Student);
+        let id = account.id;
+        // A token claiming ADMIN for a user the service reports as a student.
+        let response = get_me(
+            StubUsers::returning(Ok(account)),
+            bearer(id, Role::Admin).await,
+        )
+        .await;
+        assert_eq!(json(response).await["role"], "STUDENT");
     }
 
     #[tokio::test]
-    async fn missing_invalid_and_expired_tokens_are_401() {
-        let identities = FakeIdentityStore::default();
-        let id = identities.insert(
-            "ada@example.com",
-            AccountStatus::Active,
-            Role::Student,
-            None,
-        );
-        let state = state(identities).await;
+    async fn missing_invalid_and_expired_tokens_are_401_without_a_lookup() {
+        let state = test_support::default_state().await;
+        let id = Uuid::now_v7();
         let expired = state.access_tokens.issue_expired(id, Role::Student).token;
 
         for authorization in [
@@ -162,49 +162,37 @@ mod tests {
             Some(format!("Bearer {expired}")),
             Some(format!("Basic {expired}")),
         ] {
-            let response = get_me(state.clone(), authorization.clone()).await;
+            let users = StubUsers::returning(Ok(account(AccountStatus::Active, Role::Student)));
+            let response = get_me(users.clone(), authorization.clone()).await;
             assert_eq!(
                 response.status(),
                 StatusCode::UNAUTHORIZED,
                 "{authorization:?}"
             );
             assert_eq!(json(response).await["error"]["code"], "unauthorized");
+            assert!(users.requested.lock().unwrap().is_empty());
         }
     }
 
     #[tokio::test]
     async fn closed_or_missing_accounts_are_401_even_with_a_valid_token() {
-        let identities = FakeIdentityStore::default();
-        let ids: Vec<Uuid> = [
-            AccountStatus::Disabled,
-            AccountStatus::PendingDeletion,
-            AccountStatus::Deleted,
-        ]
-        .into_iter()
-        .enumerate()
-        .map(|(n, status)| {
-            identities.insert(&format!("u{n}@example.com"), status, Role::Student, None)
-        })
-        .chain([Uuid::now_v7()])
-        .collect();
-        let state = state(identities).await;
-
-        for id in ids {
-            let authorization = bearer(&state, id, Role::Student);
-            let response = get_me(state.clone(), authorization).await;
-            assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
-        }
+        let id = Uuid::now_v7();
+        let response = get_me(
+            StubUsers::returning(Err(UserError::NotFound)),
+            bearer(id, Role::Student).await,
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+        assert_eq!(json(response).await["error"]["code"], "unauthorized");
     }
 
     #[tokio::test]
-    async fn identity_store_outage_is_503() {
-        let state = state(FakeIdentityStore {
-            unavailable: true,
-            ..FakeIdentityStore::default()
-        })
+    async fn user_store_outage_is_503() {
+        let response = get_me(
+            StubUsers::returning(Err(UserError::Unavailable)),
+            bearer(Uuid::now_v7(), Role::Student).await,
+        )
         .await;
-        let authorization = bearer(&state, Uuid::now_v7(), Role::Student);
-        let response = get_me(state, authorization).await;
         assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
         assert_eq!(json(response).await["error"]["code"], "service_unavailable");
     }
