@@ -10,6 +10,7 @@ mod m20261113_000002_create_external_identities;
 mod m20261113_000003_create_courses;
 mod m20261113_000004_create_course_memberships;
 mod m20261115_000006_create_local_credentials;
+mod m20261210_000007_add_user_session_version;
 
 use async_trait::async_trait;
 pub use sea_orm_migration::prelude::*;
@@ -27,6 +28,7 @@ impl MigratorTrait for Migrator {
             Box::new(m20261113_000003_create_courses::Migration),
             Box::new(m20261113_000004_create_course_memberships::Migration),
             Box::new(m20261115_000006_create_local_credentials::Migration),
+            Box::new(m20261210_000007_add_user_session_version::Migration),
         ]
     }
 }

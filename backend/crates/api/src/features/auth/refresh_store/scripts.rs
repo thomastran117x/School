@@ -6,9 +6,10 @@
 
 /// Creates a family, its first token, and the user index entry.
 ///
-/// KEYS: token, family, user set. ARGV: user id, family id, token TTL ms, family TTL ms.
+/// KEYS: token, family, user set. ARGV: user id, family id, token TTL ms, family TTL
+/// ms, session version.
 pub(super) const CREATE: &str = r"
-redis.call('HSET', KEYS[1], 'family', ARGV[2], 'user', ARGV[1], 'used', '0')
+redis.call('HSET', KEYS[1], 'family', ARGV[2], 'user', ARGV[1], 'used', '0', 'version', ARGV[5])
 redis.call('PEXPIRE', KEYS[1], ARGV[3])
 redis.call('SET', KEYS[2], ARGV[1], 'PX', ARGV[4])
 redis.call('SADD', KEYS[3], ARGV[2])
@@ -21,9 +22,10 @@ return 1
 /// Atomically spends a token and stores its successor.
 ///
 /// KEYS: presented token, successor token. ARGV: family key prefix, token TTL ms.
-/// Returns `{status}` or `{'rotated', user, family, successor TTL ms}`.
+/// Returns `{status}` or `{'rotated', user, family, successor TTL ms, version}`. A
+/// token stored before versions existed counts as version 0.
 pub(super) const ROTATE: &str = r"
-local record = redis.call('HMGET', KEYS[1], 'family', 'user', 'used')
+local record = redis.call('HMGET', KEYS[1], 'family', 'user', 'used', 'version')
 if not record[1] then
   return {'invalid'}
 end
@@ -41,9 +43,10 @@ local ttl = tonumber(ARGV[2])
 if family_ttl < ttl then
   ttl = family_ttl
 end
-redis.call('HSET', KEYS[2], 'family', record[1], 'user', record[2], 'used', '0')
+local version = record[4] or '0'
+redis.call('HSET', KEYS[2], 'family', record[1], 'user', record[2], 'used', '0', 'version', version)
 redis.call('PEXPIRE', KEYS[2], ttl)
-return {'rotated', record[2], record[1], tostring(ttl)}
+return {'rotated', record[2], record[1], tostring(ttl), version}
 ";
 
 /// Revokes the family that owns the presented token.

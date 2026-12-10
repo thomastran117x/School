@@ -392,6 +392,7 @@ mod tests {
             token: token.to_owned(),
             family_id: "family".to_owned(),
             user_id: user_id.to_owned(),
+            session_version: 0,
             expires_in: Duration::from_secs(604_800),
         }
     }

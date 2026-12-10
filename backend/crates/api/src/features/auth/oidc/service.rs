@@ -96,6 +96,8 @@ pub(crate) enum CallbackOutcome {
     Linked,
     /// The identity was already linked to the signed-in account.
     AlreadyLinked,
+    /// The provider did not prove that the user authenticated just now.
+    FreshLoginRequired,
     /// A datastore was unavailable; try again.
     Unavailable,
 }
@@ -116,6 +118,7 @@ impl CallbackOutcome {
             Self::WrongAccount => "wrong_account",
             Self::Linked => "linked",
             Self::AlreadyLinked => "already_linked",
+            Self::FreshLoginRequired => "fresh_login_required",
             Self::Unavailable => "unavailable",
         }
     }
@@ -247,6 +250,11 @@ impl DefaultOidcService {
 
     /// Records a step-up when `identity` is linked to the signed-in `user_id`
     /// and the provider authenticated the user just now.
+    ///
+    /// Only a recent `auth_time` in the signed token proves the latter. Someone
+    /// using a stolen session controls the browser, so they can drop `prompt` or
+    /// `max_age` from the authorization URL and return through the provider's
+    /// existing session; a token without `auth_time` is therefore refused.
     async fn reauthenticate(
         &self,
         provider: Provider,
@@ -271,14 +279,20 @@ impl DefaultOidcService {
         if !account.can_sign_in() {
             return CallbackOutcome::AccountUnavailable;
         }
-        if let Some(auth_time) = identity.auth_time {
-            let now = SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .map_or(0, |elapsed| elapsed.as_secs());
-            let oldest = now.saturating_sub(STEP_UP_TTL.as_secs() + AUTH_TIME_SKEW_SECONDS);
-            if u64::try_from(auth_time).unwrap_or(0) < oldest {
-                return reject("stale_authentication");
-            }
+        let Some(auth_time) = identity.auth_time else {
+            tracing::warn!(
+                provider = provider.slug(),
+                "reauthentication refused: the ID token has no auth_time; enable it in the provider's app registration"
+            );
+            return CallbackOutcome::FreshLoginRequired;
+        };
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |elapsed| elapsed.as_secs());
+        let oldest = now.saturating_sub(STEP_UP_TTL.as_secs() + AUTH_TIME_SKEW_SECONDS);
+        if u64::try_from(auth_time).unwrap_or(0) < oldest {
+            tracing::info!(%user_id, provider = provider.slug(), "reauthentication refused: the provider reused an older sign-in");
+            return CallbackOutcome::FreshLoginRequired;
         }
         match self.step_ups.grant(user_id).await {
             Ok(()) => {
@@ -404,7 +418,8 @@ impl DefaultOidcService {
         match created {
             Ok(FederatedSignup::Created(user_id)) => {
                 tracing::info!(%user_id, provider = provider.slug(), "student account created from a provider identity");
-                self.session_for(user_id).await
+                // A new account starts at session version 0.
+                self.session_for(user_id, 0).await
             }
             Ok(FederatedSignup::EmailTaken | FederatedSignup::IdentityTaken) => {
                 // A concurrent first sign-in may have just linked this identity.
@@ -435,12 +450,20 @@ impl DefaultOidcService {
             tracing::info!(user_id = %account.id, "provider sign-in refused: account may not sign in");
             return CallbackOutcome::AccountUnavailable;
         }
-        self.session_for(account.id).await
+        self.session_for(account.id, account.session_version).await
     }
 
-    /// Issues a refresh session.
-    async fn session_for(&self, user_id: sea_orm::prelude::Uuid) -> CallbackOutcome {
-        match self.sessions.issue(&user_id.to_string()).await {
+    /// Issues a refresh session bound to the account's `session_version`.
+    async fn session_for(
+        &self,
+        user_id: sea_orm::prelude::Uuid,
+        session_version: u32,
+    ) -> CallbackOutcome {
+        match self
+            .sessions
+            .issue(&user_id.to_string(), session_version)
+            .await
+        {
             Ok(session) => {
                 tracing::info!(%user_id, "user signed in with a provider");
                 CallbackOutcome::SignedIn(session)
