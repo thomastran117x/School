@@ -22,26 +22,40 @@ pub(crate) struct WorkerConfig {
     pub consumer: String,
     /// Deliveries attempted before a message is dead-lettered.
     pub max_attempts: u64,
-    /// Entries read or claimed per round.
-    pub batch: usize,
     /// How long one read waits for new entries. Must be below the Redis command
     /// timeout, because the read shares the bounded connection.
     pub block: Duration,
-    /// Idle time after which an unacknowledged entry is retried.
+    /// Longest one delivery attempt may take before it is abandoned as transient.
+    pub attempt_timeout: Duration,
+    /// Idle time after which an unacknowledged entry is retried. Longer than
+    /// [`attempt_timeout`](Self::attempt_timeout), so an entry never becomes
+    /// claimable while its worker is still processing it.
     pub retry_after: Duration,
     /// Pause after a Redis failure before trying again.
     pub error_backoff: Duration,
 }
 
 impl WorkerConfig {
-    /// Derives a configuration whose blocking read fits within `command_timeout`.
-    pub(crate) fn new(consumer: String, max_attempts: u32, command_timeout: Duration) -> Self {
+    /// Derives a configuration whose blocking read fits within `command_timeout`
+    /// and whose retry delay outlasts one attempt.
+    ///
+    /// `smtp_timeout` bounds each SMTP step, not the whole conversation, so an
+    /// attempt is allowed several of them. The margin before a retry covers
+    /// reading the entry and settling it in Redis.
+    pub(crate) fn new(
+        consumer: String,
+        max_attempts: u32,
+        command_timeout: Duration,
+        smtp_timeout: Duration,
+    ) -> Self {
+        let attempt_timeout = (smtp_timeout * 3).max(Duration::from_secs(45));
+        let margin = (command_timeout * 4).max(Duration::from_secs(15));
         Self {
             consumer,
             max_attempts: u64::from(max_attempts),
-            batch: 10,
             block: (command_timeout / 2).clamp(Duration::from_millis(50), Duration::from_secs(5)),
-            retry_after: Duration::from_secs(60),
+            attempt_timeout,
+            retry_after: attempt_timeout + margin,
             error_backoff: Duration::from_secs(2),
         }
     }
@@ -59,6 +73,13 @@ pub(crate) enum Outcome {
     /// Moved to the dead-letter stream.
     DeadLettered,
 }
+
+/// Entries taken from the stream at a time.
+///
+/// Redis marks every entry of a read as pending at once. Taking more than one would
+/// let the later ones go idle behind a slow delivery, and another worker would then
+/// claim and send them a second time.
+const ENTRIES_PER_READ: usize = 1;
 
 /// Reads the outbox and delivers each message.
 pub(crate) struct MailWorker {
@@ -90,7 +111,7 @@ impl MailWorker {
         }
     }
 
-    /// Runs until `shutdown` turns `true`. A round in progress finishes first.
+    /// Runs until `shutdown` turns `true`. A delivery in progress finishes first.
     pub(crate) async fn run(&self, mut shutdown: watch::Receiver<bool>) {
         while let Err(MailError::Unavailable) = self.queue.ensure_group().await {
             if self.pause(&mut shutdown).await {
@@ -104,17 +125,24 @@ impl MailWorker {
                 break;
             }
             if Instant::now() >= next_retry_scan {
-                next_retry_scan = Instant::now() + self.config.retry_after / 2;
                 match self
                     .queue
                     .claim_stale(
                         &self.config.consumer,
                         self.config.retry_after,
-                        self.config.batch,
+                        ENTRIES_PER_READ,
                     )
                     .await
                 {
-                    Ok(batch) => self.handle_all(batch).await,
+                    Ok(stale) if stale.is_empty() => {
+                        next_retry_scan = Instant::now() + self.config.retry_after / 2;
+                    }
+                    // More may be waiting; scan again before reading new entries. A
+                    // claim restarts the entry's idle time, so this terminates.
+                    Ok(stale) => {
+                        self.handle_all(stale).await;
+                        continue;
+                    }
                     Err(MailError::Unavailable) => {
                         if self.pause(&mut shutdown).await {
                             break;
@@ -125,7 +153,7 @@ impl MailWorker {
             }
             let read = tokio::select! {
                 _ = shutdown.changed() => break,
-                read = self.queue.read_new(&self.config.consumer, self.config.batch, self.config.block) => read,
+                read = self.queue.read_new(&self.config.consumer, ENTRIES_PER_READ, self.config.block) => read,
             };
             match read {
                 Ok(batch) => self.handle_all(batch).await,
@@ -147,9 +175,9 @@ impl MailWorker {
         }
     }
 
-    /// Handles a batch in order, logging each outcome.
-    async fn handle_all(&self, batch: Vec<Delivery>) {
-        for delivery in batch {
+    /// Handles entries in order, logging each outcome.
+    async fn handle_all(&self, deliveries: Vec<Delivery>) {
+        for delivery in deliveries {
             let outcome = self.handle(&delivery).await;
             let kind = delivery.job.map(|job| job.kind.as_str());
             let user_id = delivery.job.map(|job| job.user_id.to_string());
@@ -181,9 +209,14 @@ impl MailWorker {
     ///
     /// A failure to settle (Redis down) leaves the entry pending, so it is retried;
     /// a message may then be delivered twice, which is safe because each send mints
-    /// a fresh token that replaces the previous one.
+    /// a fresh token that replaces the previous one. An attempt that overruns
+    /// [`WorkerConfig::attempt_timeout`] counts as a transient failure, so it ends
+    /// before another worker may claim the entry.
     pub(crate) async fn handle(&self, delivery: &Delivery) -> Outcome {
-        match self.deliver(delivery).await {
+        let settle = tokio::time::timeout(self.config.attempt_timeout, self.deliver(delivery))
+            .await
+            .unwrap_or_else(|_| self.retry_or_dead_letter(delivery));
+        match settle {
             Settle::Complete(outcome) => match self.queue.complete(&delivery.id).await {
                 Ok(()) => outcome,
                 Err(MailError::Unavailable) => Outcome::Retry,
@@ -313,6 +346,7 @@ mod tests {
         completed: Mutex<Vec<String>>,
         dead: Mutex<Vec<(String, &'static str)>>,
         new: Mutex<VecDeque<Vec<Delivery>>>,
+        stale: Mutex<VecDeque<Delivery>>,
         unavailable: bool,
     }
 
@@ -324,9 +358,10 @@ mod tests {
         async fn read_new(
             &self,
             _consumer: &str,
-            _count: usize,
+            count: usize,
             block: Duration,
         ) -> Result<Vec<Delivery>, MailError> {
+            assert_eq!(count, 1, "a waiting entry must not be left pending");
             let next = self.new.lock().unwrap().pop_front();
             if next.is_none() {
                 tokio::time::sleep(block).await;
@@ -337,9 +372,10 @@ mod tests {
             &self,
             _consumer: &str,
             _min_idle: Duration,
-            _count: usize,
+            count: usize,
         ) -> Result<Vec<Delivery>, MailError> {
-            Ok(Vec::new())
+            assert_eq!(count, 1, "a waiting entry must not be left pending");
+            Ok(self.stale.lock().unwrap().pop_front().into_iter().collect())
         }
         async fn complete(&self, id: &str) -> Result<(), MailError> {
             if self.unavailable {
@@ -387,7 +423,12 @@ mod tests {
             tokens.clone(),
             sender.clone(),
             templates,
-            WorkerConfig::new("test".to_owned(), 3, Duration::from_millis(100)),
+            WorkerConfig::new(
+                "test".to_owned(),
+                3,
+                Duration::from_millis(100),
+                Duration::from_secs(10),
+            ),
         );
         Harness {
             worker,
@@ -564,6 +605,78 @@ mod tests {
         let d = delivery(MailKind::VerifyEmail, user, 1);
         assert_eq!(h.worker.handle(&d).await, Outcome::Retry);
         assert!(h.sender.sent.lock().unwrap().is_empty());
+    }
+
+    /// A relay that accepts the connection and never answers.
+    struct HangingSender;
+
+    #[async_trait]
+    impl MailSender for HangingSender {
+        async fn send(&self, _mail: &OutgoingMail) -> Result<(), SendError> {
+            std::future::pending().await
+        }
+    }
+
+    #[test]
+    fn an_entry_is_not_claimable_until_its_attempt_must_have_ended() {
+        for (command, smtp) in [(1, 1), (1, 10), (30, 10), (1, 120)] {
+            let config = WorkerConfig::new(
+                "test".to_owned(),
+                3,
+                Duration::from_secs(command),
+                Duration::from_secs(smtp),
+            );
+            assert!(config.attempt_timeout >= Duration::from_secs(smtp));
+            assert!(
+                config.retry_after > config.attempt_timeout + Duration::from_secs(command),
+                "{config:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn an_attempt_that_overruns_is_abandoned_for_retry() {
+        let mut h = harness();
+        h.worker.sender = Arc::new(HangingSender);
+        h.worker.config.attempt_timeout = Duration::from_millis(20);
+        let user = h
+            .identities
+            .insert("a@example.com", AccountStatus::Active, Role::Student, None);
+
+        let first = delivery(MailKind::AccountExists, user, 1);
+        assert_eq!(h.worker.handle(&first).await, Outcome::Retry);
+        assert!(h.queue.completed.lock().unwrap().is_empty());
+
+        let last = delivery(MailKind::AccountExists, user, 3);
+        assert_eq!(h.worker.handle(&last).await, Outcome::DeadLettered);
+    }
+
+    #[tokio::test]
+    async fn run_drains_every_stale_entry_without_waiting_for_the_next_scan() {
+        let identities = FakeIdentityStore::default();
+        let user = identities.insert("a@example.com", AccountStatus::Active, Role::Student, None);
+        let queue = FakeQueue::default();
+        queue
+            .stale
+            .lock()
+            .unwrap()
+            .extend([2, 3].map(|attempts| delivery(MailKind::AccountExists, user, attempts)));
+        let h = harness_with(queue, identities);
+        let (stop, stopped) = watch::channel(false);
+        let worker = h.worker;
+        let task = tokio::spawn(async move { worker.run(stopped).await });
+        for _ in 0..50 {
+            if h.sender.sent.lock().unwrap().len() == 2 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        stop.send(true).unwrap();
+        tokio::time::timeout(Duration::from_secs(2), task)
+            .await
+            .expect("worker stops promptly")
+            .unwrap();
+        assert_eq!(h.sender.sent.lock().unwrap().len(), 2);
     }
 
     #[tokio::test]
