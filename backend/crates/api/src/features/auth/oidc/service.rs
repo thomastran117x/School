@@ -90,6 +90,8 @@ pub(crate) enum CallbackOutcome {
     /// A reauthentication was completed with an identity that is not linked to
     /// the signed-in account.
     WrongAccount,
+    /// The provider did not prove that the user authenticated just now.
+    FreshLoginRequired,
     /// A datastore was unavailable; try again.
     Unavailable,
 }
@@ -108,6 +110,7 @@ impl CallbackOutcome {
             Self::UnsupportedTenant => "unsupported_tenant",
             Self::Reauthenticated => "reauthenticated",
             Self::WrongAccount => "wrong_account",
+            Self::FreshLoginRequired => "fresh_login_required",
             Self::Unavailable => "unavailable",
         }
     }
@@ -200,6 +203,11 @@ impl DefaultOidcService {
 
     /// Records a step-up when `identity` is linked to the signed-in `user_id`
     /// and the provider authenticated the user just now.
+    ///
+    /// Only a recent `auth_time` in the signed token proves the latter. Someone
+    /// using a stolen session controls the browser, so they can drop `prompt` or
+    /// `max_age` from the authorization URL and return through the provider's
+    /// existing session; a token without `auth_time` is therefore refused.
     async fn reauthenticate(
         &self,
         provider: Provider,
@@ -224,14 +232,20 @@ impl DefaultOidcService {
         if !account.can_sign_in() {
             return CallbackOutcome::AccountUnavailable;
         }
-        if let Some(auth_time) = identity.auth_time {
-            let now = SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .map_or(0, |elapsed| elapsed.as_secs());
-            let oldest = now.saturating_sub(STEP_UP_TTL.as_secs() + AUTH_TIME_SKEW_SECONDS);
-            if u64::try_from(auth_time).unwrap_or(0) < oldest {
-                return reject("stale_authentication");
-            }
+        let Some(auth_time) = identity.auth_time else {
+            tracing::warn!(
+                provider = provider.slug(),
+                "reauthentication refused: the ID token has no auth_time; enable it in the provider's app registration"
+            );
+            return CallbackOutcome::FreshLoginRequired;
+        };
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |elapsed| elapsed.as_secs());
+        let oldest = now.saturating_sub(STEP_UP_TTL.as_secs() + AUTH_TIME_SKEW_SECONDS);
+        if u64::try_from(auth_time).unwrap_or(0) < oldest {
+            tracing::info!(%user_id, provider = provider.slug(), "reauthentication refused: the provider reused an older sign-in");
+            return CallbackOutcome::FreshLoginRequired;
         }
         match self.step_ups.grant(user_id).await {
             Ok(()) => {

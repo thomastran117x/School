@@ -831,8 +831,8 @@ mod reauthentication {
             .query_pairs()
             .into_owned()
             .collect();
-        assert_eq!(query["prompt"], "login", "the provider must ask again");
-        assert_eq!(query["max_age"], "0");
+        assert_eq!(query["max_age"], "0", "the provider should ask again");
+        assert!(query["claims"].contains("auth_time"));
         let (code, state) = h.idp.authorize(&started.authorization_url, overrides);
         h.service
             .callback(
@@ -863,16 +863,30 @@ mod reauthentication {
     }
 
     #[tokio::test]
-    async fn another_identity_or_an_old_authentication_grants_nothing() {
+    async fn a_reused_or_unproven_provider_session_grants_nothing() {
+        let (h, user) = linked().await;
+        // The browser can strip `prompt`, `max_age` and `claims` from the URL: the
+        // provider then reuses its session and omits or backdates `auth_time`.
+        for auth_time in [Value::Null, json!(unix_now() - 3600), json!(-1)] {
+            let overrides = if auth_time.is_null() {
+                json!({})
+            } else {
+                json!({"auth_time": auth_time})
+            };
+            let outcome = reauthenticate(&h, user, overrides).await;
+            assert_eq!(outcome.code(), "fresh_login_required", "{auth_time}");
+        }
+        assert!(h.step_ups.granted.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn another_identity_grants_nothing() {
         let (h, user) = linked().await;
         let outcome = reauthenticate(&h, user, json!({"sub": "someone-else"})).await;
         assert!(
             matches!(outcome, CallbackOutcome::WrongAccount),
             "{outcome:?}"
         );
-
-        let outcome = reauthenticate(&h, user, json!({"auth_time": unix_now() - 3600})).await;
-        assert!(matches!(outcome, CallbackOutcome::Failed), "{outcome:?}");
 
         // The identity belongs to a different signed-in user.
         let outcome = reauthenticate(&h, uuid::Uuid::now_v7(), json!({})).await;
