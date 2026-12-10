@@ -150,7 +150,8 @@ pub trait AuthService: Send + Sync {
     /// Rotation is a single atomic Redis script, so concurrent use of one token
     /// yields at most one successor. Presenting an already rotated token revokes
     /// its whole family. An account that may no longer sign in loses every
-    /// session.
+    /// session. A session opened before the password was last replaced is refused
+    /// and revoked.
     async fn refresh(&self, refresh_token: &str) -> Result<Session, RefreshError>;
 
     /// Revokes every refresh session of `user_id`.
@@ -255,7 +256,13 @@ impl AuthService for DefaultAuthService {
             tracing::error!("access token signing failed");
             AuthError::Internal
         })?;
-        let refresh_token = self.sessions.issue(&account.id.to_string()).await?;
+        // `account` was read together with the hash just verified. If the password
+        // was replaced meanwhile, this version is outdated and the session can
+        // never be refreshed.
+        let refresh_token = self
+            .sessions
+            .issue(&account.id.to_string(), account.session_version)
+            .await?;
         tracing::info!(user_id = %account.id, "user signed in");
         Ok(Session {
             access_token,
@@ -310,6 +317,21 @@ impl AuthService for DefaultAuthService {
             tracing::info!(%user_id, "refresh refused for an account that may not sign in");
             return Err(RefreshError::Rejected);
         };
+        if successor.session_version != account.session_version {
+            // Opened with a password that has since been replaced. Sessions opened
+            // with the new password are unaffected. A failed revocation is
+            // harmless: the versions can never match again.
+            if self
+                .sessions
+                .revoke_session(&successor.token)
+                .await
+                .is_err()
+            {
+                tracing::warn!(%user_id, "could not revoke an outdated session");
+            }
+            tracing::info!(%user_id, "refresh refused for a session older than the password");
+            return Err(RefreshError::Rejected);
+        }
 
         let access_token = self.tokens.issue(account.id, account.role).map_err(|_| {
             tracing::error!("access token signing failed");
@@ -405,6 +427,7 @@ pub(crate) mod tests {
             status,
             email_verified: status == AccountStatus::Active,
             created_at: DateTime::default(),
+            session_version: 0,
         }
     }
 
@@ -551,6 +574,7 @@ pub(crate) mod tests {
                 return Ok(false);
             }
             *hash = Some(password_hash);
+            account.session_version += 1;
             if account.status == AccountStatus::Unverified {
                 account.status = AccountStatus::Active;
                 account.email_verified = true;
@@ -576,7 +600,11 @@ pub(crate) mod tests {
 
     #[async_trait]
     impl RefreshSessionStore for FakeSessions {
-        async fn issue(&self, user_id: &str) -> Result<IssuedSession, RefreshStoreError> {
+        async fn issue(
+            &self,
+            user_id: &str,
+            session_version: u32,
+        ) -> Result<IssuedSession, RefreshStoreError> {
             if self.unavailable {
                 return Err(RefreshStoreError::Unavailable);
             }
@@ -585,6 +613,7 @@ pub(crate) mod tests {
                 token: format!("refresh-{}", Uuid::new_v4().simple()),
                 family_id: "family".to_owned(),
                 user_id: user_id.to_owned(),
+                session_version,
                 expires_in: Duration::from_secs(604_800),
             })
         }
@@ -832,6 +861,7 @@ pub(crate) mod tests {
             token: "successor-token".to_owned(),
             family_id: "family".to_owned(),
             user_id: user_id.to_owned(),
+            session_version: 0,
             expires_in: Duration::from_secs(600),
         }
     }
@@ -874,6 +904,55 @@ pub(crate) mod tests {
             );
             assert_eq!(*f.sessions.revoked_users.lock().unwrap(), [id.to_string()]);
         }
+    }
+
+    #[tokio::test]
+    async fn a_login_that_raced_a_password_reset_cannot_be_refreshed() {
+        let f = fixture(FakeIdentityStore::default(), FakeSessions::default());
+        let id = f.identities.insert(
+            "ada@example.com",
+            AccountStatus::Active,
+            Role::Student,
+            Some(hash(PASSWORD).await),
+        );
+        // The login read the old credential; its session is created only after the
+        // reset has replaced the password and revoked every session it could see.
+        let raced = f
+            .service
+            .login(login("ada@example.com", PASSWORD))
+            .await
+            .unwrap();
+        assert!(
+            f.identities
+                .replace_password(id, hash("a brand new passphrase").await)
+                .await
+                .unwrap()
+        );
+        *f.sessions.rotation.lock().unwrap() =
+            Some(RotationOutcome::Rotated(raced.refresh_token.clone()));
+        assert!(matches!(
+            f.service.refresh("old").await,
+            Err(RefreshError::Rejected)
+        ));
+        assert_eq!(
+            *f.sessions.revoked.lock().unwrap(),
+            [raced.refresh_token.token]
+        );
+        assert!(
+            f.sessions.revoked_users.lock().unwrap().is_empty(),
+            "sessions opened with the new password stay"
+        );
+
+        // A sign-in with the new password is bound to the new version and works.
+        let current = f
+            .service
+            .login(login("ada@example.com", "a brand new passphrase"))
+            .await
+            .unwrap();
+        assert_eq!(current.refresh_token.session_version, 1);
+        *f.sessions.rotation.lock().unwrap() =
+            Some(RotationOutcome::Rotated(current.refresh_token));
+        assert!(f.service.refresh("old").await.is_ok());
     }
 
     #[tokio::test]
