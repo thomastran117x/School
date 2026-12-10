@@ -22,7 +22,7 @@ use crate::{
     features::auth::{
         identity::{
             EmailAddress, FederatedIdentity, FederatedSignup, IdentityStore, IdentityStoreError,
-            NewStudentAccount, UserAccount,
+            LinkOutcome, NewStudentAccount, UserAccount,
         },
         refresh_store::{IssuedSession, RefreshSessionStore},
         step_up::{STEP_UP_TTL, StepUpStore},
@@ -48,6 +48,8 @@ pub(crate) enum StartError {
     NotConfigured,
     /// The intent acts on an account but no signed-in user was given.
     SessionRequired,
+    /// Linking needs a recent reauthentication, which is missing or spent.
+    ReauthenticationRequired,
     /// Redis could not store the transaction.
     Unavailable,
 }
@@ -90,6 +92,10 @@ pub(crate) enum CallbackOutcome {
     /// A reauthentication was completed with an identity that is not linked to
     /// the signed-in account.
     WrongAccount,
+    /// The identity is now linked to the signed-in account.
+    Linked,
+    /// The identity was already linked to the signed-in account.
+    AlreadyLinked,
     /// A datastore was unavailable; try again.
     Unavailable,
 }
@@ -108,6 +114,8 @@ impl CallbackOutcome {
             Self::UnsupportedTenant => "unsupported_tenant",
             Self::Reauthenticated => "reauthenticated",
             Self::WrongAccount => "wrong_account",
+            Self::Linked => "linked",
+            Self::AlreadyLinked => "already_linked",
             Self::Unavailable => "unavailable",
         }
     }
@@ -195,6 +203,45 @@ impl DefaultOidcService {
             identities,
             sessions,
             step_ups,
+        }
+    }
+
+    /// Links `identity` to the signed-in `user_id`. Never moves an identity that
+    /// belongs to another account.
+    async fn link(
+        &self,
+        provider: Provider,
+        identity: VerifiedIdentity,
+        user_id: Option<sea_orm::prelude::Uuid>,
+    ) -> CallbackOutcome {
+        let Some(user_id) = user_id else {
+            return reject("missing_user");
+        };
+        let linked = self
+            .identities
+            .link_identity(
+                user_id,
+                FederatedIdentity {
+                    provider: provider.identity_provider(),
+                    subject: identity.subject,
+                    tenant_id: identity.tenant_id,
+                    email_verified: false,
+                },
+            )
+            .await;
+        match linked {
+            Ok(LinkOutcome::Linked) => {
+                tracing::info!(%user_id, provider = provider.slug(), "provider identity linked");
+                CallbackOutcome::Linked
+            }
+            Ok(LinkOutcome::AlreadyLinked) => CallbackOutcome::AlreadyLinked,
+            Ok(LinkOutcome::IdentityTaken | LinkOutcome::ProviderTaken) => {
+                tracing::info!(%user_id, provider = provider.slug(), "link refused: identity or provider already in use");
+                CallbackOutcome::Conflict
+            }
+            Ok(LinkOutcome::AccountUnavailable) => CallbackOutcome::AccountUnavailable,
+            Ok(LinkOutcome::InvalidIdentity) => reject("invalid_identity"),
+            Err(error) => error.into(),
         }
     }
 
@@ -473,6 +520,16 @@ impl OidcService for DefaultOidcService {
         } else {
             None
         };
+        if let (Intent::Link, Some(user_id)) = (intent, user_id) {
+            let reauthenticated = self
+                .step_ups
+                .consume(user_id)
+                .await
+                .map_err(|_| StartError::Unavailable)?;
+            if !reauthenticated {
+                return Err(StartError::ReauthenticationRequired);
+            }
+        }
         let state = generate_token();
         let verifier = generate_token();
         let nonce = generate_token();
@@ -494,7 +551,7 @@ impl OidcService for DefaultOidcService {
                 &state,
                 &pkce_challenge(&verifier),
                 &nonce,
-                intent.requires_session(),
+                intent == Intent::Reauthenticate,
             ),
             binding,
         })
@@ -516,6 +573,7 @@ impl OidcService for DefaultOidcService {
                 self.reauthenticate(provider, identity, transaction.user_id)
                     .await
             }
+            Intent::Link => self.link(provider, identity, transaction.user_id).await,
         }
     }
 }

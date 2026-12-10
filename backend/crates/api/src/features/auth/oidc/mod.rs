@@ -42,5 +42,6 @@ mod transaction;
 
 pub(crate) use client::OidcHttp;
 pub(crate) use handlers::router;
+pub(crate) use provider::Provider;
 pub(crate) use service::{DefaultOidcService, OidcService};
 pub(crate) use transaction::RedisTransactionStore;

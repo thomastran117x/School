@@ -40,8 +40,8 @@ pub(crate) fn router(limiter: &RateLimiter) -> Router<AppState> {
 #[derive(Deserialize, validator::Validate)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct StartRequest {
-    /// What the sign-in is for: `signin`, or `reauthenticate` (bearer token
-    /// required).
+    /// What the sign-in is for: `signin`, or `reauthenticate` or `link` (bearer
+    /// token required; `link` also needs a recent reauthentication).
     pub intent: Intent,
 }
 
@@ -78,6 +78,7 @@ async fn start(
         .map_err(|error| match error {
             StartError::NotConfigured => AppError::NotFound,
             StartError::SessionRequired => AppError::Unauthorized,
+            StartError::ReauthenticationRequired => AppError::ReauthenticationRequired,
             StartError::Unavailable => AppError::DependencyUnavailable,
         })?;
     let mut response = Json(StartResponse {

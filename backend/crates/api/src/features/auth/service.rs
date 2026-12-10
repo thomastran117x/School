@@ -346,7 +346,8 @@ pub(crate) mod tests {
             auth::{
                 identity::{
                     AccountStatus, DELETED_DISPLAY_NAME, DeletionOutcome, FederatedIdentity,
-                    FederatedSignup, IdentityProvider, PasswordHash, Role,
+                    FederatedSignup, IdentityProvider, LinkOutcome, LinkedIdentity, PasswordHash,
+                    Role, SignInMethods, UnlinkOutcome,
                 },
                 refresh_store::RotationOutcome,
             },
@@ -534,6 +535,92 @@ pub(crate) mod tests {
             };
             account.display_name = display_name;
             Ok(Some(account.clone()))
+        }
+
+        async fn sign_in_methods(
+            &self,
+            id: Uuid,
+        ) -> Result<Option<SignInMethods>, IdentityStoreError> {
+            if self.unavailable {
+                return Err(IdentityStoreError::Unavailable);
+            }
+            let has_password = match self
+                .accounts
+                .lock()
+                .unwrap()
+                .values()
+                .find(|(account, _)| account.id == id && account.can_sign_in())
+            {
+                Some((_, hash)) => hash.is_some(),
+                None => return Ok(None),
+            };
+            let identities = self
+                .identities
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|(_, user)| **user == id)
+                .map(|((provider, _), _)| LinkedIdentity {
+                    provider: *provider,
+                    linked_at: DateTime::default(),
+                })
+                .collect();
+            Ok(Some(SignInMethods {
+                has_password,
+                identities,
+            }))
+        }
+
+        async fn link_identity(
+            &self,
+            id: Uuid,
+            identity: FederatedIdentity,
+        ) -> Result<LinkOutcome, IdentityStoreError> {
+            let Some(_) = self.sign_in_methods(id).await? else {
+                return Ok(LinkOutcome::AccountUnavailable);
+            };
+            let mut identities = self.identities.lock().unwrap();
+            let key = (identity.provider, identity.subject);
+            if let Some(owner) = identities.get(&key) {
+                return Ok(if *owner == id {
+                    LinkOutcome::AlreadyLinked
+                } else {
+                    LinkOutcome::IdentityTaken
+                });
+            }
+            if identities
+                .iter()
+                .any(|((provider, _), user)| *user == id && *provider == key.0)
+            {
+                return Ok(LinkOutcome::ProviderTaken);
+            }
+            identities.insert(key, id);
+            Ok(LinkOutcome::Linked)
+        }
+
+        async fn unlink_identity(
+            &self,
+            id: Uuid,
+            provider: IdentityProvider,
+        ) -> Result<UnlinkOutcome, IdentityStoreError> {
+            let Some(methods) = self.sign_in_methods(id).await? else {
+                return Ok(UnlinkOutcome::AccountUnavailable);
+            };
+            if !methods
+                .identities
+                .iter()
+                .any(|identity| identity.provider == provider)
+            {
+                return Ok(UnlinkOutcome::NotLinked);
+            }
+            if !methods.has_password && methods.identities.len() == 1 {
+                return Ok(UnlinkOutcome::LastMethod);
+            }
+            self.identities
+                .lock()
+                .unwrap()
+                .retain(|(linked, _), user| !(*user == id && *linked == provider));
+            Ok(UnlinkOutcome::Unlinked)
         }
 
         async fn delete_account(&self, id: Uuid) -> Result<DeletionOutcome, IdentityStoreError> {
