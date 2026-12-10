@@ -88,6 +88,28 @@ impl ProviderConfig {
         }
     }
 
+    /// Whether a key published for `key_issuer` may sign a token with this `iss`
+    /// and `tid`.
+    ///
+    /// Microsoft's shared key set holds keys for every tenant (`issuer` contains the
+    /// placeholder `{tenantid}`) and keys for one tenant only, such as personal
+    /// accounts. A key must never vouch for another tenant, so the key's issuer,
+    /// with the token's tenant filled in, must equal the token's. A Microsoft key
+    /// without an issuer is refused. Google's keys have no such scope.
+    pub(crate) fn accepts_signing_key(
+        &self,
+        key_issuer: Option<&str>,
+        issuer: &str,
+        tenant: Option<&str>,
+    ) -> bool {
+        match self.provider {
+            Provider::Google => true,
+            Provider::Microsoft => key_issuer.zip(tenant).is_some_and(|(key_issuer, tenant)| {
+                key_issuer.replace("{tenantid}", tenant) == issuer
+            }),
+        }
+    }
+
     /// The tenant to store with the identity: Microsoft's `tid`, nothing for
     /// other providers.
     pub(crate) fn tenant(&self, tenant: Option<String>) -> Option<String> {
@@ -212,6 +234,27 @@ mod tests {
             microsoft.tenant(Some(organization.to_owned())).as_deref(),
             Some(organization)
         );
+    }
+
+    #[test]
+    fn microsoft_signing_keys_are_limited_to_their_issuer() {
+        let microsoft = config(Provider::Microsoft, "https://login.microsoftonline.com");
+        let personal = "9188040d-6c67-4c5b-b112-36a304b66dad";
+        let organization = "72f988bf-86f1-41af-91ab-2d7cd011db47";
+        let issuer = |tenant: &str| format!("https://login.microsoftonline.com/{tenant}/v2.0");
+        let accepts = |key: Option<&str>, tenant: &str| {
+            microsoft.accepts_signing_key(key, &issuer(tenant), Some(tenant))
+        };
+
+        let shared = issuer("{tenantid}");
+        assert!(accepts(Some(&shared), personal));
+        assert!(accepts(Some(&shared), organization));
+        let consumer = issuer(personal);
+        assert!(accepts(Some(&consumer), personal));
+        assert!(!accepts(Some(&consumer), organization));
+        assert!(!accepts(None, organization));
+        assert!(!microsoft.accepts_signing_key(Some(&shared), &issuer(organization), None));
+        assert!(google(GOOGLE_ISSUER).accepts_signing_key(None, GOOGLE_ISSUER, None));
     }
 
     #[test]
