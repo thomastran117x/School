@@ -56,7 +56,7 @@ pub enum AccountStatus {
 }
 
 /// Supported OAuth / OpenID Connect identity providers.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, EnumIter, DeriveActiveEnum)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, EnumIter, DeriveActiveEnum)]
 #[sea_orm(rs_type = "String", db_type = "String(StringLen::N(16))")]
 pub enum IdentityProvider {
     /// Google accounts.

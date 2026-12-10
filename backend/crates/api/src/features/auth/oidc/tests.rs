@@ -1,0 +1,688 @@
+//! OpenID Connect tests against an in-process fake identity provider.
+//!
+//! The fake serves a token endpoint and a JWKS on `127.0.0.1:0`. Tests play the
+//! browser: they start a sign-in, "authorize" at the fake (which records the PKCE
+//! challenge and nonce from the authorization URL and returns a code), then call
+//! back. No real provider or credential is involved.
+
+use std::{
+    collections::HashMap,
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicUsize, Ordering},
+    },
+    time::{SystemTime, UNIX_EPOCH},
+};
+
+use axum::{
+    Form, Json, Router,
+    body::Body,
+    extract::State,
+    http::{Method, Request, StatusCode, header},
+    response::{IntoResponse, Response},
+    routing::{get, post},
+};
+use base64::{Engine, engine::general_purpose::STANDARD};
+use jsonwebtoken::{EncodingKey, Header};
+use serde_json::{Value, json};
+use tower::ServiceExt;
+use url::Url;
+
+use super::{
+    client::OidcHttp,
+    provider::Provider,
+    service::{CallbackOutcome, CallbackParams, DefaultOidcService, OidcService},
+    test_keys,
+    transaction::{Intent, pkce_challenge, tests::FakeTransactions},
+};
+use crate::{
+    app,
+    config::{OAuthSettings, OidcClientSettings},
+    features::auth::{
+        identity::{AccountStatus, IdentityProvider, Role},
+        service::tests::{FakeIdentityStore, FakeSessions},
+    },
+    state::test_support,
+};
+
+const CLIENT_ID: &str = "test-client";
+const CLIENT_SECRET: &str = "test-secret";
+const REDIRECT_URI: &str = "http://127.0.0.1/api/auth/oauth/google/callback";
+
+/// A code the fake issued, waiting for its token request.
+struct Grant {
+    challenge: String,
+    claims: Value,
+}
+
+#[derive(Default)]
+struct IdpState {
+    grants: Mutex<HashMap<String, Grant>>,
+    jwks_hits: AtomicUsize,
+    token_hits: AtomicUsize,
+}
+
+/// The fake identity provider.
+struct FakeIdp {
+    base: Url,
+    state: Arc<IdpState>,
+}
+
+impl FakeIdp {
+    async fn start() -> Self {
+        let state = Arc::new(IdpState::default());
+        let app = Router::new()
+            .route("/jwks", get(jwks))
+            .route("/token", post(token))
+            .with_state(state.clone());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        Self {
+            base: Url::parse(&format!("http://{address}")).unwrap(),
+            state,
+        }
+    }
+
+    fn settings(&self) -> OidcClientSettings {
+        OidcClientSettings {
+            client_id: CLIENT_ID.to_owned(),
+            client_secret: CLIENT_SECRET.to_owned(),
+            redirect_uri: Url::parse(REDIRECT_URI).unwrap(),
+            issuer: self.base.as_str().trim_end_matches('/').to_owned(),
+            authorization_url: self.base.join("/authorize").unwrap(),
+            token_url: self.base.join("/token").unwrap(),
+            jwks_url: self.base.join("/jwks").unwrap(),
+        }
+    }
+
+    /// Plays the user approving at the provider: records the challenge and nonce
+    /// from `authorization_url` and returns a code for `overrides` merged into
+    /// valid default claims.
+    fn authorize(&self, authorization_url: &Url, overrides: Value) -> (String, String) {
+        let query: HashMap<String, String> = authorization_url.query_pairs().into_owned().collect();
+        let now = unix_now();
+        let mut claims = json!({
+            "iss": self.settings().issuer,
+            "aud": CLIENT_ID,
+            "sub": "google-subject-1",
+            "iat": now,
+            "exp": now + 300,
+            "nonce": query["nonce"],
+            "email": "Ada@Example.com",
+            "email_verified": true,
+            "name": "Ada Lovelace",
+        });
+        for (key, value) in overrides.as_object().unwrap() {
+            if value.is_null() {
+                claims.as_object_mut().unwrap().remove(key);
+            } else {
+                claims[key] = value.clone();
+            }
+        }
+        let code = format!("code-{}", uuid::Uuid::new_v4().simple());
+        self.state.grants.lock().unwrap().insert(
+            code.clone(),
+            Grant {
+                challenge: query["code_challenge"].clone(),
+                claims,
+            },
+        );
+        (code, query["state"].clone())
+    }
+}
+
+fn unix_now() -> i64 {
+    i64::try_from(
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_secs(),
+    )
+    .unwrap()
+}
+
+async fn jwks(State(state): State<Arc<IdpState>>) -> Response {
+    state.jwks_hits.fetch_add(1, Ordering::SeqCst);
+    (
+        [(header::CACHE_CONTROL, "public, max-age=600")],
+        Json(json!({"keys": [{
+            "kty": "RSA", "use": "sig", "alg": "RS256", "kid": "primary",
+            "n": test_keys::PRIMARY_MODULUS, "e": test_keys::EXPONENT,
+        }]})),
+    )
+        .into_response()
+}
+
+/// Token endpoint: checks the client, the redirect URI and PKCE, then signs.
+///
+/// Claim `__kid` overrides the key id, `__rogue` signs with an unpublished key and
+/// `__alg` (`HS256`) forges an HMAC token.
+async fn token(
+    State(state): State<Arc<IdpState>>,
+    Form(form): Form<HashMap<String, String>>,
+) -> Response {
+    state.token_hits.fetch_add(1, Ordering::SeqCst);
+    let invalid = || {
+        (
+            StatusCode::BAD_REQUEST,
+            Json(json!({"error": "invalid_grant"})),
+        )
+            .into_response()
+    };
+    if form.get("grant_type").map(String::as_str) != Some("authorization_code")
+        || form.get("client_id").map(String::as_str) != Some(CLIENT_ID)
+        || form.get("client_secret").map(String::as_str) != Some(CLIENT_SECRET)
+        || form.get("redirect_uri").map(String::as_str) != Some(REDIRECT_URI)
+    {
+        return invalid();
+    }
+    let Some(grant) = form
+        .get("code")
+        .and_then(|code| state.grants.lock().unwrap().remove(code))
+    else {
+        return invalid();
+    };
+    let Some(verifier) = form.get("code_verifier") else {
+        return invalid();
+    };
+    if pkce_challenge(verifier) != grant.challenge {
+        return invalid();
+    }
+    let mut claims = grant.claims;
+    let object = claims.as_object_mut().unwrap();
+    let kid = object
+        .remove("__kid")
+        .and_then(|v| v.as_str().map(str::to_owned));
+    let rogue = object.remove("__rogue").is_some();
+    let hmac = object.remove("__alg").is_some();
+    let id_token = if hmac {
+        let mut header = Header::new(jsonwebtoken::Algorithm::HS256);
+        header.kid = Some("primary".to_owned());
+        jsonwebtoken::encode(&header, &claims, &EncodingKey::from_secret(b"guess")).unwrap()
+    } else {
+        let der = if rogue {
+            test_keys::ROGUE_PRIVATE_DER
+        } else {
+            test_keys::PRIMARY_PRIVATE_DER
+        };
+        let mut header = Header::new(jsonwebtoken::Algorithm::RS256);
+        header.kid = Some(kid.unwrap_or_else(|| "primary".to_owned()));
+        let key = EncodingKey::from_rsa_der(&STANDARD.decode(der).unwrap());
+        jsonwebtoken::encode(&header, &claims, &key).unwrap()
+    };
+    Json(json!({"id_token": id_token, "access_token": "unused", "token_type": "Bearer"}))
+        .into_response()
+}
+
+struct Harness {
+    idp: FakeIdp,
+    service: Arc<DefaultOidcService>,
+    identities: Arc<FakeIdentityStore>,
+    sessions: Arc<FakeSessions>,
+    transactions: Arc<FakeTransactions>,
+}
+
+async fn harness_with(identities: FakeIdentityStore, sessions: FakeSessions) -> Harness {
+    let idp = FakeIdp::start().await;
+    let identities = Arc::new(identities);
+    let sessions = Arc::new(sessions);
+    let transactions = Arc::new(FakeTransactions::default());
+    let service = Arc::new(DefaultOidcService::new(
+        &OAuthSettings {
+            google: Some(idp.settings()),
+        },
+        OidcHttp::new(true),
+        transactions.clone(),
+        identities.clone(),
+        sessions.clone(),
+    ));
+    Harness {
+        idp,
+        service,
+        identities,
+        sessions,
+        transactions,
+    }
+}
+
+async fn harness() -> Harness {
+    harness_with(FakeIdentityStore::default(), FakeSessions::default()).await
+}
+
+impl Harness {
+    /// Starts a sign-in, approves it with `overrides`, and calls back with the
+    /// browser's binding cookie.
+    async fn sign_in(&self, overrides: Value) -> CallbackOutcome {
+        let started = self
+            .service
+            .start(Provider::Google, Intent::SignIn)
+            .await
+            .unwrap();
+        let (code, state) = self.idp.authorize(&started.authorization_url, overrides);
+        self.service
+            .callback(
+                Provider::Google,
+                CallbackParams {
+                    code: Some(code),
+                    state: Some(state),
+                    error: None,
+                },
+                Some(started.binding),
+            )
+            .await
+    }
+
+    fn account_count(&self) -> usize {
+        self.identities.accounts.lock().unwrap().len()
+    }
+}
+
+fn assert_signed_in(outcome: &CallbackOutcome) {
+    assert!(
+        matches!(outcome, CallbackOutcome::SignedIn(_)),
+        "expected a sign-in, got {outcome:?}"
+    );
+}
+
+#[tokio::test]
+async fn first_login_creates_a_verified_student_and_return_login_reuses_it() {
+    let h = harness().await;
+    assert_signed_in(&h.sign_in(json!({})).await);
+    assert_eq!(h.account_count(), 1);
+    let (account, password) = h.identities.accounts.lock().unwrap()["ada@example.com"].clone();
+    assert_eq!(account.role, Role::Student);
+    assert_eq!(account.status, AccountStatus::Active);
+    assert!(password.is_none(), "federated accounts have no password");
+
+    // The provider changed the user's email: the subject still matches.
+    assert_signed_in(&h.sign_in(json!({"email": "renamed@example.com"})).await);
+    assert_eq!(h.account_count(), 1);
+    assert_eq!(h.sessions.issued.lock().unwrap().len(), 2);
+}
+
+#[tokio::test]
+async fn an_unverified_provider_email_creates_an_unverified_account() {
+    let h = harness().await;
+    assert_signed_in(&h.sign_in(json!({"email_verified": "false"})).await);
+    let (account, _) = h.identities.accounts.lock().unwrap()["ada@example.com"].clone();
+    assert_eq!(account.status, AccountStatus::Unverified);
+}
+
+#[tokio::test]
+async fn an_existing_email_is_never_merged() {
+    let identities = FakeIdentityStore::default();
+    identities.insert(
+        "ada@example.com",
+        AccountStatus::Active,
+        Role::Student,
+        None,
+    );
+    let h = harness_with(identities, FakeSessions::default()).await;
+
+    let outcome = h.sign_in(json!({})).await;
+    assert!(matches!(outcome, CallbackOutcome::Conflict), "{outcome:?}");
+    assert!(h.identities.identities.lock().unwrap().is_empty());
+    assert!(h.sessions.issued.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn linked_accounts_that_may_not_sign_in_are_refused() {
+    let identities = FakeIdentityStore::default();
+    let user = identities.insert(
+        "x@example.com",
+        AccountStatus::Disabled,
+        Role::Student,
+        None,
+    );
+    identities.link(IdentityProvider::Google, "google-subject-1", user);
+    let h = harness_with(identities, FakeSessions::default()).await;
+    assert!(matches!(
+        h.sign_in(json!({})).await,
+        CallbackOutcome::AccountUnavailable
+    ));
+}
+
+#[tokio::test]
+async fn a_missing_email_cannot_create_an_account() {
+    let h = harness().await;
+    assert!(matches!(
+        h.sign_in(json!({"email": null})).await,
+        CallbackOutcome::EmailRequired
+    ));
+    assert_eq!(h.account_count(), 0);
+}
+
+#[tokio::test]
+async fn forged_or_mismatched_tokens_are_rejected() {
+    let now = unix_now();
+    let cases = [
+        json!({"nonce": "someone-elses-nonce"}),
+        json!({"nonce": null}),
+        json!({"aud": "another-client"}),
+        json!({"iss": "https://evil.example"}),
+        json!({"exp": now - 3600}),
+        json!({"iat": now + 3600, "exp": now + 7200}),
+        json!({"sub": ""}),
+        json!({"__rogue": true}),
+        json!({"__rogue": true, "__kid": "rogue"}),
+        json!({"__alg": "HS256"}),
+    ];
+    for overrides in cases {
+        let h = harness().await;
+        let outcome = h.sign_in(overrides.clone()).await;
+        assert!(
+            matches!(outcome, CallbackOutcome::Failed),
+            "{overrides}: {outcome:?}"
+        );
+        assert_eq!(h.account_count(), 0, "{overrides}");
+    }
+}
+
+#[tokio::test]
+async fn unknown_key_ids_refetch_at_most_once_a_minute() {
+    let h = harness().await;
+    assert_signed_in(&h.sign_in(json!({})).await);
+    for _ in 0..3 {
+        assert!(matches!(
+            h.sign_in(json!({"__kid": "rotated", "sub": "other"})).await,
+            CallbackOutcome::Failed
+        ));
+    }
+    assert_eq!(h.idp.state.jwks_hits.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn callbacks_must_be_bound_fresh_and_unused() {
+    let h = harness().await;
+    let started = h
+        .service
+        .start(Provider::Google, Intent::SignIn)
+        .await
+        .unwrap();
+    let (code, state) = h.idp.authorize(&started.authorization_url, json!({}));
+    let params = |code: &str, state: &str| CallbackParams {
+        code: Some(code.to_owned()),
+        state: Some(state.to_owned()),
+        error: None,
+    };
+
+    // Another browser (no or a different binding cookie) cannot finish it, and
+    // the attempt spends the transaction.
+    assert!(matches!(
+        h.service
+            .callback(
+                Provider::Google,
+                params(&code, &state),
+                Some("other".to_owned())
+            )
+            .await,
+        CallbackOutcome::Failed
+    ));
+    assert!(matches!(
+        h.service
+            .callback(
+                Provider::Google,
+                params(&code, &state),
+                Some(started.binding)
+            )
+            .await,
+        CallbackOutcome::Expired
+    ));
+    assert!(matches!(
+        h.service
+            .callback(Provider::Google, params(&code, "unknown-state"), None)
+            .await,
+        CallbackOutcome::Expired
+    ));
+    assert_eq!(
+        h.idp.state.token_hits.load(Ordering::SeqCst),
+        0,
+        "no code was exchanged"
+    );
+}
+
+#[tokio::test]
+async fn a_wrong_pkce_verifier_is_refused_by_the_provider() {
+    let h = harness().await;
+    let started = h
+        .service
+        .start(Provider::Google, Intent::SignIn)
+        .await
+        .unwrap();
+    let (code, state) = h.idp.authorize(&started.authorization_url, json!({}));
+    h.transactions
+        .pending
+        .lock()
+        .unwrap()
+        .get_mut(&state)
+        .unwrap()
+        .pkce_verifier = "tampered-verifier".to_owned();
+    let outcome = h
+        .service
+        .callback(
+            Provider::Google,
+            CallbackParams {
+                code: Some(code),
+                state: Some(state),
+                error: None,
+            },
+            Some(started.binding),
+        )
+        .await;
+    assert!(matches!(outcome, CallbackOutcome::Failed), "{outcome:?}");
+}
+
+#[tokio::test]
+async fn denied_consent_is_reported_without_a_token_request() {
+    let h = harness().await;
+    let started = h
+        .service
+        .start(Provider::Google, Intent::SignIn)
+        .await
+        .unwrap();
+    let state: String = started
+        .authorization_url
+        .query_pairs()
+        .find(|(name, _)| name == "state")
+        .unwrap()
+        .1
+        .into_owned();
+    let outcome = h
+        .service
+        .callback(
+            Provider::Google,
+            CallbackParams {
+                code: None,
+                state: Some(state),
+                error: Some("access_denied".to_owned()),
+            },
+            Some(started.binding),
+        )
+        .await;
+    assert!(matches!(outcome, CallbackOutcome::Denied));
+    assert_eq!(h.idp.state.token_hits.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+async fn datastore_outages_fail_closed() {
+    let h = harness_with(
+        FakeIdentityStore {
+            unavailable: true,
+            ..FakeIdentityStore::default()
+        },
+        FakeSessions::default(),
+    )
+    .await;
+    assert!(matches!(
+        h.sign_in(json!({})).await,
+        CallbackOutcome::Unavailable
+    ));
+
+    let h = harness_with(
+        FakeIdentityStore::default(),
+        FakeSessions {
+            unavailable: true,
+            ..FakeSessions::default()
+        },
+    )
+    .await;
+    assert!(matches!(
+        h.sign_in(json!({})).await,
+        CallbackOutcome::Unavailable
+    ));
+}
+
+/// Router-level checks: CSRF on start, the binding cookie, and the redirect.
+mod routes {
+    use super::*;
+
+    async fn router(h: &Harness) -> Router {
+        let mut state = test_support::default_state().await;
+        let mut settings = (*state.config).clone();
+        settings.frontend_base_url = Some(Url::parse("https://school.example.edu").unwrap());
+        state.config = Arc::new(settings);
+        state.oidc = h.service.clone();
+        app::router(state)
+    }
+
+    fn start_request(slug: &str, csrf: bool) -> Request<Body> {
+        let mut builder = Request::builder()
+            .method(Method::POST)
+            .uri(format!("/api/auth/oauth/{slug}/start"))
+            .header(header::CONTENT_TYPE, "application/json");
+        if csrf {
+            builder = builder.header("x-csrf-protection", "1");
+        }
+        builder
+            .body(Body::from(json!({"intent": "signin"}).to_string()))
+            .unwrap()
+    }
+
+    fn set_cookies(response: &Response) -> Vec<String> {
+        response
+            .headers()
+            .get_all(header::SET_COOKIE)
+            .iter()
+            .map(|value| value.to_str().unwrap().to_owned())
+            .collect()
+    }
+
+    async fn json_body(response: Response) -> Value {
+        use http_body_util::BodyExt;
+        let bytes = response.into_body().collect().await.unwrap().to_bytes();
+        serde_json::from_slice(&bytes).unwrap()
+    }
+
+    #[tokio::test]
+    async fn start_requires_csrf_and_a_configured_provider() {
+        let h = harness().await;
+        let app = router(&h).await;
+        let forged = app
+            .clone()
+            .oneshot(start_request("google", false))
+            .await
+            .unwrap();
+        assert_eq!(forged.status(), StatusCode::FORBIDDEN);
+        let unknown = app
+            .clone()
+            .oneshot(start_request("github", true))
+            .await
+            .unwrap();
+        assert_eq!(unknown.status(), StatusCode::NOT_FOUND);
+
+        let mut state = test_support::default_state().await;
+        state.oidc = Arc::new(DefaultOidcService::new(
+            &OAuthSettings::default(),
+            OidcHttp::new(true),
+            Arc::new(FakeTransactions::default()),
+            Arc::new(FakeIdentityStore::default()),
+            Arc::new(FakeSessions::default()),
+        ));
+        let disabled = app::router(state)
+            .oneshot(start_request("google", true))
+            .await
+            .unwrap();
+        assert_eq!(disabled.status(), StatusCode::NOT_FOUND);
+    }
+
+    #[tokio::test]
+    async fn a_full_sign_in_sets_the_refresh_cookie_and_redirects_with_a_code_only() {
+        let h = harness().await;
+        let app = router(&h).await;
+
+        let started = app
+            .clone()
+            .oneshot(start_request("google", true))
+            .await
+            .unwrap();
+        assert_eq!(started.status(), StatusCode::OK);
+        assert_eq!(started.headers()[header::CACHE_CONTROL], "no-store");
+        let cookies = set_cookies(&started);
+        let binding = cookies[0].split(';').next().unwrap().to_owned();
+        assert!(binding.starts_with("school_oauth="));
+        assert!(cookies[0].contains("SameSite=Lax"));
+        assert!(cookies[0].contains("HttpOnly"));
+        let body = json_body(started).await;
+        let authorization_url = Url::parse(body["authorization_url"].as_str().unwrap()).unwrap();
+        assert!(authorization_url.as_str().starts_with(h.idp.base.as_str()));
+
+        let (code, state) = h.idp.authorize(&authorization_url, json!({}));
+        let callback = app
+            .oneshot(
+                Request::builder()
+                    .uri(format!(
+                        "/api/auth/oauth/google/callback?code={code}&state={state}&scope=openid"
+                    ))
+                    .header(header::COOKIE, &binding)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(callback.status(), StatusCode::SEE_OTHER);
+        assert_eq!(
+            callback.headers()[header::LOCATION],
+            "https://school.example.edu/auth/callback?result=signed_in"
+        );
+        assert_eq!(callback.headers()[header::REFERRER_POLICY], "no-referrer");
+        let cookies = set_cookies(&callback);
+        assert!(cookies.iter().any(|c| c.starts_with("school_oauth=;")));
+        let refresh = cookies
+            .iter()
+            .find(|c| c.starts_with("school_refresh="))
+            .expect("the refresh cookie is set");
+        assert!(refresh.contains("SameSite=Strict"));
+        assert!(
+            !callback.headers()[header::LOCATION]
+                .to_str()
+                .unwrap()
+                .contains(&code)
+        );
+    }
+
+    #[tokio::test]
+    async fn a_failed_callback_redirects_without_a_session() {
+        let h = harness().await;
+        let app = router(&h).await;
+        let callback = app
+            .oneshot(
+                Request::builder()
+                    .uri("/api/auth/oauth/google/callback?code=x&state=unknown")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(callback.status(), StatusCode::SEE_OTHER);
+        assert_eq!(
+            callback.headers()[header::LOCATION],
+            "https://school.example.edu/auth/callback?result=expired"
+        );
+        assert!(
+            !set_cookies(&callback)
+                .iter()
+                .any(|c| c.starts_with("school_refresh="))
+        );
+    }
+}

@@ -146,6 +146,8 @@ Configuration comes from environment variables. For local Cargo runs, `dotenvy` 
 | `MAIL_MAX_DELIVERY_ATTEMPTS` | No | `5` | Deliveries attempted (1 to 20) before a message moves to the dead-letter stream |
 | `EMAIL_VERIFICATION_TTL_SECONDS` | No | `86400` | Lifetime of a verification link (1 hour to 7 days) |
 | `PASSWORD_RESET_TTL_SECONDS` | No | `1800` | Lifetime of a password-reset link (5 minutes to 24 hours) |
+| `OAUTH_GOOGLE_CLIENT_ID` / `_CLIENT_SECRET` / `_REDIRECT_URI` | No | unset | Google sign-in; set all three or none. The secret is never logged. The redirect URI must be the exact registered callback (`https://<api>/api/auth/oauth/google/callback`), https outside development, with no query. Requires `FRONTEND_BASE_URL` |
+| `OAUTH_GOOGLE_ISSUER` / `_AUTHORIZATION_URL` / `_TOKEN_URL` / `_JWKS_URL` | No | Google's production endpoints | Overrides for tests against a fake provider; https outside development |
 
 ### HTTP hardening, errors and logging
 
@@ -262,6 +264,7 @@ All keys are built with `Key::new(KeyNamespace, id)` as `app:v1:<namespace>:<id>
 | `EmailToken` | `app:v1:email_token:` | `EMAIL_VERIFICATION_TTL_SECONDS` / `PASSWORD_RESET_TTL_SECONDS` | One verification or reset token, keyed by its SHA-256 hash |
 | `EmailTokenUser` | `app:v1:email_token_user:` | same as the token | Pointer to a user's current token per purpose, so a new link replaces the old one |
 | `MailCooldown` | `app:v1:mail_cooldown:` | 60 seconds (links) / 15 minutes (notices) | Per-account, per-kind send cooldown |
+| `OAuthTransaction` | `app:v1:oauth_transaction:` | 10 minutes | One pending provider sign-in (PKCE verifier, nonce, binding hash), keyed by the SHA-256 of its `state`; taken once by the callback |
 
 ### Redis operations
 
@@ -366,6 +369,18 @@ Routes live in `crates/api/src/features/auth/` and are mounted below `/api/auth`
 - **`POST /api/auth/forgot-password`** `{"email"}` queues a reset link when the address belongs to an account that may sign in and has a password. An account that signs in only with Google or Microsoft is instead sent a message explaining how it signs in, never a link.
 - Both address routes return `202` `{"status":"accepted"}` for **every** valid address, known or not, and whether or not mail could be queued, so neither the body nor the status reveals an account. A per-account cooldown (60 seconds for links, 15 minutes for notices a third party can trigger) stops one inbox being flooded; a suppressed request still returns `202`.
 - **`POST /api/auth/reset-password`** `{"token", "password"}` sets a new password. The password must meet the signup policy (`422` otherwise, without spending the link). In order, the service checks the link without spending it, hashes the password, revokes **every** refresh session, spends the link (exactly one of several concurrent requests wins), stores the new hash and revokes sessions once more, so no session opened with the old password survives. `204` on success; an `UNVERIFIED` account also becomes `ACTIVE`, because receiving the link proved control of the address. `400` `invalid_token` for an unusable link. `503` when Redis or MySQL is unavailable; if Redis fails before the link is spent, the same link can be retried.
+
+**Sign in with Google** (`features/auth/oidc/`, AUTH-08). OpenID Connect authorization code flow with PKCE (S256), a nonce, and a browser binding cookie. The provider is enabled only when `OAUTH_GOOGLE_*` is configured.
+
+1. **`POST /api/auth/oauth/google/start`** `{"intent":"signin"}` requires the CSRF header, so another site cannot start a sign-in in the user's browser. It stores a single-use transaction in Redis for 10 minutes (PKCE verifier, nonce, hash of a binding value), sets the binding cookie `school_oauth` (`HttpOnly; Secure; SameSite=Lax; Path=/api/auth/oauth; Max-Age=600`), and returns `200` `{"authorization_url"}`. The frontend then navigates there. `404` for an unknown or unconfigured provider, `503` when Redis is down. The cookie is `Lax` because Google's redirect back is a cross-site navigation, on which a `Strict` cookie would not be sent.
+2. **`GET /api/auth/oauth/google/callback`** takes the transaction by `state` (so a callback works once) and requires the binding cookie to match (so a callback cannot be completed in another browser). It exchanges the code server-side with the client secret and PKCE verifier, then verifies the ID token against Google's JWKS: RS256 only, a published key id, issuer (`https://accounts.google.com` or `accounts.google.com`), audience equal to the client id, `exp` and `iat` with 60 seconds of skew, the nonce, and a non-empty `sub`. Signing keys are cached for the provider's `max-age` (5 minutes to 24 hours); an unknown key id triggers at most one refetch a minute.
+3. **Account resolution** uses `(GOOGLE, sub)` only, never the email.
+   - A linked identity signs in if the account may sign in (`UNVERIFIED` or `ACTIVE`); otherwise `account_unavailable`.
+   - A new identity whose email already belongs to any account is refused with `conflict`. Nothing is linked or merged; the user signs in with their existing method and links Google from account settings.
+   - Otherwise a `STUDENT` without a password is created with the identity in one transaction. It is `ACTIVE` when Google sets `email_verified`, else `UNVERIFIED`. The display name comes from the `name` claim (or the address's local part). An ID token without an email gives `email_required`.
+4. The callback always answers `303 See Other` to `FRONTEND_BASE_URL/auth/callback?result=<code>` and clears the binding cookie. The URL carries only the result code, never a code, token or claim, and the response sends `Referrer-Policy: no-referrer`. A successful sign-in sets the normal refresh cookie; the frontend then calls `POST /api/auth/refresh` for an access token. Result codes: `signed_in`, `denied` (consent refused), `expired` (unknown, used or timed-out sign-in), `failed` (anything that did not verify), `conflict`, `email_required`, `account_unavailable`, `unavailable` (Redis or MySQL down; try again).
+
+Provider codes, tokens, claims and the client secret are never logged; failures log a fixed reason label. Register the redirect URI exactly as configured, and add the frontend origin to the OAuth consent screen. CI and local tests use an in-process fake provider, never a real Google account.
 
 **`GET /api/users/me`** (`features/users/`) returns the caller's own profile.
 

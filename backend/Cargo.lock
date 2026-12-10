@@ -270,6 +270,7 @@ dependencies = [
  "opensearch",
  "rand 0.8.8",
  "redis",
+ "reqwest",
  "sea-orm",
  "serde",
  "serde_json",

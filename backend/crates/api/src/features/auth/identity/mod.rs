@@ -24,11 +24,12 @@ pub(crate) mod entities;
 mod models;
 mod store;
 
-pub(crate) use email::{EmailAddress, InvalidEmail};
+pub(crate) use email::EmailAddress;
 pub(crate) use models::{
-    AccountStatus, IdentityModelError, IdentityProvider, NewExternalIdentity, NewLocalCredential,
-    NewStudentAccount, PasswordAlgorithm, PasswordHash, Role,
+    AccountStatus, IdentityProvider, NewExternalIdentity, NewLocalCredential, NewStudentAccount,
+    PasswordHash, Role,
 };
 pub(crate) use store::{
-    IdentityStore, IdentityStoreError, LocalLogin, MySqlIdentityStore, SignupOutcome, UserAccount,
+    FederatedIdentity, FederatedSignup, IdentityStore, IdentityStoreError, LocalLogin,
+    MySqlIdentityStore, SignupOutcome, UserAccount,
 };

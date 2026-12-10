@@ -20,8 +20,9 @@ use sea_orm::{
 use thiserror::Error;
 
 use super::{
-    AccountStatus, EmailAddress, NewLocalCredential, NewStudentAccount, PasswordHash, Role,
-    entities::{local_credential, user},
+    AccountStatus, EmailAddress, IdentityProvider, NewExternalIdentity, NewLocalCredential,
+    NewStudentAccount, PasswordHash, Role,
+    entities::{external_identity, local_credential, user},
 };
 use crate::infrastructure::{DatabaseClient, DatabaseError};
 
@@ -32,6 +33,32 @@ pub enum SignupOutcome {
     Created(Uuid),
     /// Another account already uses the canonical email; nothing was written.
     EmailTaken,
+}
+
+/// Result of creating a student from a federated identity.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FederatedSignup {
+    /// The account and its identity link were created.
+    Created(Uuid),
+    /// Another account already uses the canonical email; nothing was written.
+    EmailTaken,
+    /// The identity was linked concurrently; nothing was written.
+    IdentityTaken,
+    /// The provider's subject or tenant does not fit the schema.
+    InvalidIdentity,
+}
+
+/// A provider identity to link to a new account.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FederatedIdentity {
+    /// The identity provider.
+    pub provider: IdentityProvider,
+    /// The provider's immutable subject.
+    pub subject: String,
+    /// Microsoft tenant id; `None` for other providers.
+    pub tenant_id: Option<String>,
+    /// Whether the provider vouches for the email address.
+    pub email_verified: bool,
 }
 
 /// Current state of one account, without credential material.
@@ -135,6 +162,23 @@ pub trait IdentityStore: Send + Sync {
     /// Reads the current state of the account `id`.
     async fn find_user(&self, id: Uuid) -> Result<Option<UserAccount>, IdentityStoreError>;
 
+    /// Finds the account linked to `(provider, subject)`. Email is never consulted.
+    async fn find_by_external_identity(
+        &self,
+        provider: IdentityProvider,
+        subject: &str,
+    ) -> Result<Option<UserAccount>, IdentityStoreError>;
+
+    /// Atomically creates a student and links `identity` to it.
+    ///
+    /// The account is `ACTIVE` with a verification time when the provider vouches
+    /// for the email address, `UNVERIFIED` otherwise. It has no password.
+    async fn create_federated_student(
+        &self,
+        account: NewStudentAccount,
+        identity: FederatedIdentity,
+    ) -> Result<FederatedSignup, IdentityStoreError>;
+
     /// Moves an `UNVERIFIED` account to `ACTIVE` and records the verification time.
     ///
     /// Returns whether the account changed; an account in any other state is left
@@ -211,6 +255,39 @@ impl IdentityStore for MySqlIdentityStore {
             .map_err(|error| unavailable("find_user", &error))
     }
 
+    async fn find_by_external_identity(
+        &self,
+        provider: IdentityProvider,
+        subject: &str,
+    ) -> Result<Option<UserAccount>, IdentityStoreError> {
+        let subject = subject.to_owned();
+        let found = self
+            .database
+            .run(move |db| {
+                Box::pin(
+                    external_identity::Entity::find()
+                        .filter(external_identity::Column::Provider.eq(provider))
+                        .filter(external_identity::Column::ProviderSubject.eq(subject))
+                        .find_also_related(user::Entity)
+                        .one(db),
+                )
+            })
+            .await
+            .map_err(|error| unavailable("find_by_external_identity", &error))?;
+        Ok(found.and_then(|(_, user)| user).map(UserAccount::from))
+    }
+
+    async fn create_federated_student(
+        &self,
+        account: NewStudentAccount,
+        identity: FederatedIdentity,
+    ) -> Result<FederatedSignup, IdentityStoreError> {
+        self.database
+            .run(move |db| Box::pin(create_federated_student(db, account, identity)))
+            .await
+            .map_err(|error| unavailable("create_federated_student", &error))
+    }
+
     async fn mark_email_verified(&self, id: Uuid) -> Result<bool, IdentityStoreError> {
         self.database
             .run(move |db| {
@@ -234,6 +311,63 @@ impl IdentityStore for MySqlIdentityStore {
             .await
             .map_err(|error| unavailable("replace_password", &error))
     }
+}
+
+/// Inserts a federated student and its identity link in one transaction.
+///
+/// # Errors
+///
+/// Returns the `DbErr` for any failure other than a duplicate email or
+/// identity, after rolling back.
+pub(crate) async fn create_federated_student<C>(
+    db: &C,
+    account: NewStudentAccount,
+    identity: FederatedIdentity,
+) -> Result<FederatedSignup, DbErr>
+where
+    C: TransactionTrait,
+{
+    let user = account.into_active_model();
+    let ActiveValue::Set(user_id) = user.id else {
+        return Err(DbErr::Custom(
+            "signup insert has no generated id".to_owned(),
+        ));
+    };
+    let Ok(link) = NewExternalIdentity::new(
+        user_id,
+        identity.provider,
+        identity.subject,
+        identity.tenant_id,
+    ) else {
+        return Ok(FederatedSignup::InvalidIdentity);
+    };
+    let txn = db.begin().await?;
+    if let Err(error) = user::Entity::insert(user)
+        .exec_without_returning(&txn)
+        .await
+    {
+        txn.rollback().await?;
+        return match error.sql_err() {
+            Some(SqlErr::UniqueConstraintViolation(_)) => Ok(FederatedSignup::EmailTaken),
+            _ => Err(error),
+        };
+    }
+    if let Err(error) = external_identity::Entity::insert(link.into_active_model())
+        .exec_without_returning(&txn)
+        .await
+    {
+        txn.rollback().await?;
+        // The user is new, so only `(provider, provider_subject)` can collide.
+        return match error.sql_err() {
+            Some(SqlErr::UniqueConstraintViolation(_)) => Ok(FederatedSignup::IdentityTaken),
+            _ => Err(error),
+        };
+    }
+    if identity.email_verified {
+        verify_unverified(&txn, user_id).await?;
+    }
+    txn.commit().await?;
+    Ok(FederatedSignup::Created(user_id))
 }
 
 /// `UPDATE users SET ACTIVE, email_verified_at = now WHERE id = ? AND UNVERIFIED`.
@@ -655,6 +789,122 @@ mod tests {
             let replacement = PasswordHash::new(OTHER_HASH.to_owned()).unwrap();
             assert!(!store.replace_password(id, replacement).await.unwrap());
             assert_eq!(credential(&client, id).await.password_hash.expose(), HASH);
+        }
+
+        fn google(subject: &str, email_verified: bool) -> FederatedIdentity {
+            FederatedIdentity {
+                provider: IdentityProvider::Google,
+                subject: subject.to_owned(),
+                tenant_id: None,
+                email_verified,
+            }
+        }
+
+        #[tokio::test]
+        #[ignore = "requires the integration-test MySQL instance (DATABASE_URL)"]
+        async fn federated_students_are_created_linked_and_found_by_subject_only() {
+            let client = client().await;
+            let store = MySqlIdentityStore::new(client.clone());
+            let email = unique_email();
+            let subject = format!("sub-{}", Uuid::now_v7().simple());
+
+            let created = store
+                .create_federated_student(
+                    NewStudentAccount::new(&email, "Ada".to_owned()),
+                    google(&subject, true),
+                )
+                .await
+                .unwrap();
+            let FederatedSignup::Created(user_id) = created else {
+                panic!("expected a new account, got {created:?}");
+            };
+            let account = store
+                .find_by_external_identity(IdentityProvider::Google, &subject)
+                .await
+                .unwrap()
+                .expect("the identity is linked");
+            assert_eq!(account.id, user_id);
+            assert_eq!(account.role, Role::Student);
+            assert_eq!(account.status, AccountStatus::Active);
+            let login = store.find_local_login(&email).await.unwrap().unwrap();
+            assert!(login.password_hash.is_none(), "no password credential");
+
+            assert_eq!(
+                store
+                    .find_by_external_identity(IdentityProvider::Microsoft, &subject)
+                    .await
+                    .unwrap(),
+                None,
+                "the provider is part of the key"
+            );
+            assert_eq!(
+                store
+                    .find_by_external_identity(IdentityProvider::Google, &subject.to_uppercase())
+                    .await
+                    .unwrap(),
+                None,
+                "subjects are case-sensitive"
+            );
+        }
+
+        #[tokio::test]
+        #[ignore = "requires the integration-test MySQL instance (DATABASE_URL)"]
+        async fn federated_signups_never_merge_or_duplicate() {
+            let client = client().await;
+            let store = MySqlIdentityStore::new(client.clone());
+            let email = unique_email();
+            store
+                .create_local_student(NewStudentAccount::new(&email, "Ada".to_owned()), hash())
+                .await
+                .unwrap();
+            let subject = format!("sub-{}", Uuid::now_v7().simple());
+            assert_eq!(
+                store
+                    .create_federated_student(
+                        NewStudentAccount::new(&email, "Ada".to_owned()),
+                        google(&subject, true),
+                    )
+                    .await
+                    .unwrap(),
+                FederatedSignup::EmailTaken
+            );
+            assert_eq!(
+                store
+                    .find_by_external_identity(IdentityProvider::Google, &subject)
+                    .await
+                    .unwrap(),
+                None,
+                "a refused signup links nothing"
+            );
+
+            let first = store
+                .create_federated_student(
+                    NewStudentAccount::new(&unique_email(), "Bo".to_owned()),
+                    google(&subject, false),
+                )
+                .await
+                .unwrap();
+            assert!(matches!(first, FederatedSignup::Created(_)));
+            assert_eq!(
+                store
+                    .create_federated_student(
+                        NewStudentAccount::new(&unique_email(), "Cy".to_owned()),
+                        google(&subject, false),
+                    )
+                    .await
+                    .unwrap(),
+                FederatedSignup::IdentityTaken
+            );
+            assert_eq!(
+                store
+                    .create_federated_student(
+                        NewStudentAccount::new(&unique_email(), "Di".to_owned()),
+                        google("", false),
+                    )
+                    .await
+                    .unwrap(),
+                FederatedSignup::InvalidIdentity
+            );
         }
     }
 }

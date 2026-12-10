@@ -1,0 +1,409 @@
+//! Starting a provider sign-in and completing its callback.
+
+use std::{collections::HashMap, sync::Arc};
+
+use async_trait::async_trait;
+use subtle::ConstantTimeEq;
+use url::Url;
+
+use super::{
+    client::{JwksCache, OidcHttp},
+    id_token::{self, VerifiedIdentity},
+    provider::{Provider, ProviderConfig},
+    transaction::{Intent, OAuthTransaction, TransactionStore, pkce_challenge},
+};
+use crate::{
+    config::OAuthSettings,
+    extract::rules::MAX_NAME_LEN,
+    features::auth::{
+        identity::{
+            EmailAddress, FederatedIdentity, FederatedSignup, IdentityStore, IdentityStoreError,
+            NewStudentAccount, UserAccount,
+        },
+        refresh_store::{IssuedSession, RefreshSessionStore},
+        token::{generate_token, hash_token},
+    },
+};
+
+/// A started sign-in.
+pub(crate) struct StartedSignIn {
+    /// Where to send the browser.
+    pub authorization_url: Url,
+    /// Value for the binding cookie.
+    pub binding: String,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// Why a sign-in could not be started.
+pub(crate) enum StartError {
+    /// The provider is unknown or not configured.
+    NotConfigured,
+    /// Redis could not store the transaction.
+    Unavailable,
+}
+
+/// Query parameters of a provider callback. Unknown parameters are ignored.
+#[derive(Default)]
+pub(crate) struct CallbackParams {
+    /// Authorization code.
+    pub code: Option<String>,
+    /// The `state` sent at start.
+    pub state: Option<String>,
+    /// OAuth error code, when the provider refused.
+    pub error: Option<String>,
+}
+
+#[derive(Debug)]
+/// How a callback ended. Each outcome maps to one `result` code for the browser.
+pub(crate) enum CallbackOutcome {
+    /// Signed in; the refresh cookie carries this session.
+    SignedIn(IssuedSession),
+    /// The user declined at the provider.
+    Denied,
+    /// The sign-in was not started here, timed out or was already completed.
+    Expired,
+    /// The provider's answer could not be verified.
+    Failed,
+    /// The identity is new but its email belongs to an existing account.
+    Conflict,
+    /// The provider did not share a usable email address.
+    EmailRequired,
+    /// The linked account may not sign in.
+    AccountUnavailable,
+    /// A datastore was unavailable; try again.
+    Unavailable,
+}
+
+impl CallbackOutcome {
+    /// The `result` code sent to the frontend.
+    pub(crate) fn code(&self) -> &'static str {
+        match self {
+            Self::SignedIn(_) => "signed_in",
+            Self::Denied => "denied",
+            Self::Expired => "expired",
+            Self::Failed => "failed",
+            Self::Conflict => "conflict",
+            Self::EmailRequired => "email_required",
+            Self::AccountUnavailable => "account_unavailable",
+            Self::Unavailable => "unavailable",
+        }
+    }
+}
+
+impl From<IdentityStoreError> for CallbackOutcome {
+    fn from(_: IdentityStoreError) -> Self {
+        Self::Unavailable
+    }
+}
+
+#[async_trait]
+/// OpenID Connect sign-in use cases.
+pub(crate) trait OidcService: Send + Sync {
+    /// Whether `provider` is configured.
+    fn is_enabled(&self, provider: Provider) -> bool;
+
+    /// Starts a sign-in: stores a transaction and returns the authorization URL
+    /// and the binding cookie value.
+    async fn start(&self, provider: Provider, intent: Intent) -> Result<StartedSignIn, StartError>;
+
+    /// Completes a callback. `binding` is the browser's binding cookie.
+    async fn callback(
+        &self,
+        provider: Provider,
+        params: CallbackParams,
+        binding: Option<String>,
+    ) -> CallbackOutcome;
+}
+
+/// A configured provider and its key cache.
+struct Runtime {
+    config: ProviderConfig,
+    keys: JwksCache,
+}
+
+/// [`OidcService`] over the identity store, Redis transactions and sessions.
+pub(crate) struct DefaultOidcService {
+    providers: HashMap<Provider, Runtime>,
+    http: OidcHttp,
+    transactions: Arc<dyn TransactionStore>,
+    identities: Arc<dyn IdentityStore>,
+    sessions: Arc<dyn RefreshSessionStore>,
+}
+
+impl DefaultOidcService {
+    /// Creates the service for every configured provider.
+    pub(crate) fn new(
+        settings: &OAuthSettings,
+        http: OidcHttp,
+        transactions: Arc<dyn TransactionStore>,
+        identities: Arc<dyn IdentityStore>,
+        sessions: Arc<dyn RefreshSessionStore>,
+    ) -> Self {
+        let mut providers = HashMap::new();
+        for (provider, configured) in [(Provider::Google, &settings.google)] {
+            if let Some(client) = configured {
+                providers.insert(
+                    provider,
+                    Runtime {
+                        keys: JwksCache::new(http.clone(), client.jwks_url.clone()),
+                        config: ProviderConfig {
+                            provider,
+                            settings: client.clone(),
+                        },
+                    },
+                );
+            }
+        }
+        Self {
+            providers,
+            http,
+            transactions,
+            identities,
+            sessions,
+        }
+    }
+
+    /// Verifies the callback and returns the provider's identity and the
+    /// transaction it completes.
+    async fn verify_callback(
+        &self,
+        provider: Provider,
+        params: CallbackParams,
+        binding: Option<String>,
+    ) -> Result<(VerifiedIdentity, OAuthTransaction), CallbackOutcome> {
+        let runtime = self
+            .providers
+            .get(&provider)
+            .ok_or(CallbackOutcome::Failed)?;
+        let state = params.state.ok_or_else(|| reject("missing_state"))?;
+        let transaction = self
+            .transactions
+            .take(&state)
+            .await
+            .map_err(|_| CallbackOutcome::Unavailable)?
+            .ok_or_else(|| {
+                tracing::info!(
+                    provider = provider.slug(),
+                    "sign-in callback has no pending transaction"
+                );
+                CallbackOutcome::Expired
+            })?;
+        if transaction.provider != provider.slug() {
+            return Err(reject("provider_mismatch"));
+        }
+        let bound = binding.is_some_and(|binding| {
+            bool::from(
+                hash_token(&binding)
+                    .as_bytes()
+                    .ct_eq(transaction.binding_hash.as_bytes()),
+            )
+        });
+        if !bound {
+            return Err(reject("binding_mismatch"));
+        }
+        if let Some(error) = params.error {
+            tracing::info!(
+                provider = provider.slug(),
+                "provider returned an authorization error"
+            );
+            return Err(match error.as_str() {
+                "access_denied"
+                | "consent_required"
+                | "interaction_required"
+                | "login_required" => CallbackOutcome::Denied,
+                _ => CallbackOutcome::Failed,
+            });
+        }
+        let code = params.code.ok_or_else(|| reject("missing_code"))?;
+        let id_token = self
+            .http
+            .exchange_code(&runtime.config.settings, &code, &transaction.pkce_verifier)
+            .await
+            .map_err(|error| {
+                tracing::warn!(
+                    provider = provider.slug(),
+                    error = error.label(),
+                    "code exchange failed"
+                );
+                CallbackOutcome::Failed
+            })?;
+        let identity = id_token::verify(
+            &id_token,
+            &runtime.config,
+            &runtime.keys,
+            &transaction.nonce,
+        )
+        .await
+        .map_err(|rejection| {
+            tracing::warn!(
+                provider = provider.slug(),
+                reason = rejection.label(),
+                "ID token rejected"
+            );
+            CallbackOutcome::Failed
+        })?;
+        Ok((identity, transaction))
+    }
+
+    /// Signs in the account linked to `identity`, creating a student when the
+    /// identity is new and its email is not already registered.
+    async fn sign_in(&self, provider: Provider, identity: VerifiedIdentity) -> CallbackOutcome {
+        let stored = provider.identity_provider();
+        match self
+            .identities
+            .find_by_external_identity(stored, &identity.subject)
+            .await
+        {
+            Ok(Some(account)) => return self.open_session(&account).await,
+            Ok(None) => {}
+            Err(error) => return error.into(),
+        }
+        let Some(email) = identity
+            .email
+            .as_deref()
+            .and_then(|email| EmailAddress::parse(email).ok())
+        else {
+            return CallbackOutcome::EmailRequired;
+        };
+        let account = NewStudentAccount::new(&email, display_name(&identity, &email));
+        let created = self
+            .identities
+            .create_federated_student(
+                account,
+                FederatedIdentity {
+                    provider: stored,
+                    subject: identity.subject.clone(),
+                    tenant_id: None,
+                    email_verified: identity.email_verified,
+                },
+            )
+            .await;
+        match created {
+            Ok(FederatedSignup::Created(user_id)) => {
+                tracing::info!(%user_id, provider = provider.slug(), "student account created from a provider identity");
+                self.session_for(user_id).await
+            }
+            Ok(FederatedSignup::EmailTaken | FederatedSignup::IdentityTaken) => {
+                // A concurrent first sign-in may have just linked this identity.
+                match self
+                    .identities
+                    .find_by_external_identity(stored, &identity.subject)
+                    .await
+                {
+                    Ok(Some(account)) => self.open_session(&account).await,
+                    Ok(None) => {
+                        tracing::info!(
+                            provider = provider.slug(),
+                            "provider sign-in refused: email already registered"
+                        );
+                        CallbackOutcome::Conflict
+                    }
+                    Err(error) => error.into(),
+                }
+            }
+            Ok(FederatedSignup::InvalidIdentity) => reject("invalid_identity"),
+            Err(error) => error.into(),
+        }
+    }
+
+    /// Opens a session for an existing account that may sign in.
+    async fn open_session(&self, account: &UserAccount) -> CallbackOutcome {
+        if !account.can_sign_in() {
+            tracing::info!(user_id = %account.id, "provider sign-in refused: account may not sign in");
+            return CallbackOutcome::AccountUnavailable;
+        }
+        self.session_for(account.id).await
+    }
+
+    /// Issues a refresh session.
+    async fn session_for(&self, user_id: sea_orm::prelude::Uuid) -> CallbackOutcome {
+        match self.sessions.issue(&user_id.to_string()).await {
+            Ok(session) => {
+                tracing::info!(%user_id, "user signed in with a provider");
+                CallbackOutcome::SignedIn(session)
+            }
+            Err(_) => CallbackOutcome::Unavailable,
+        }
+    }
+}
+
+/// Logs why a callback failed and returns [`CallbackOutcome::Failed`].
+fn reject(reason: &'static str) -> CallbackOutcome {
+    tracing::warn!(reason, "sign-in callback rejected");
+    CallbackOutcome::Failed
+}
+
+/// The display name for a new account: the `name` claim, or the address's local
+/// part, trimmed and bounded.
+fn display_name(identity: &VerifiedIdentity, email: &EmailAddress) -> String {
+    let candidate = identity
+        .name
+        .as_deref()
+        .map(str::trim)
+        .filter(|name| !name.is_empty())
+        .unwrap_or_else(|| email.as_str().split('@').next().unwrap_or("Student"));
+    let bounded: String = candidate
+        .chars()
+        .filter(|c| !c.is_control())
+        .take(usize::try_from(MAX_NAME_LEN).unwrap_or(usize::MAX))
+        .collect();
+    let bounded = bounded.trim();
+    if bounded.is_empty() {
+        "Student".to_owned()
+    } else {
+        bounded.to_owned()
+    }
+}
+
+#[async_trait]
+impl OidcService for DefaultOidcService {
+    fn is_enabled(&self, provider: Provider) -> bool {
+        self.providers.contains_key(&provider)
+    }
+
+    async fn start(&self, provider: Provider, intent: Intent) -> Result<StartedSignIn, StartError> {
+        let runtime = self
+            .providers
+            .get(&provider)
+            .ok_or(StartError::NotConfigured)?;
+        let state = generate_token();
+        let verifier = generate_token();
+        let nonce = generate_token();
+        let binding = generate_token();
+        let transaction = OAuthTransaction {
+            provider: provider.slug().to_owned(),
+            intent,
+            pkce_verifier: verifier.clone(),
+            nonce: nonce.clone(),
+            binding_hash: hash_token(&binding),
+            user_id: None,
+        };
+        self.transactions
+            .save(&state, &transaction)
+            .await
+            .map_err(|_| StartError::Unavailable)?;
+        Ok(StartedSignIn {
+            authorization_url: runtime.config.authorization_url(
+                &state,
+                &pkce_challenge(&verifier),
+                &nonce,
+            ),
+            binding,
+        })
+    }
+
+    async fn callback(
+        &self,
+        provider: Provider,
+        params: CallbackParams,
+        binding: Option<String>,
+    ) -> CallbackOutcome {
+        let (identity, transaction) = match self.verify_callback(provider, params, binding).await {
+            Ok(verified) => verified,
+            Err(outcome) => return outcome,
+        };
+        match transaction.intent {
+            Intent::SignIn => self.sign_in(provider, identity).await,
+        }
+    }
+}

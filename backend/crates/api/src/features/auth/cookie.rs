@@ -14,6 +14,12 @@
 //!
 //! Cookie-authenticated routes additionally require the CSRF header described
 //! in [`super::csrf`].
+//!
+//! The OpenID Connect binding cookie (`school_oauth`) ties a sign-in started in
+//! this browser to the provider's callback. It is `HttpOnly`, `Secure`, host-only,
+//! limited to `Path=/api/auth/oauth`, lives ten minutes, and is `SameSite=Lax`:
+//! the provider's redirect back is a cross-site top-level navigation, on which a
+//! `Strict` cookie would not be sent. It holds a random value, never a token.
 
 use std::time::Duration;
 
@@ -43,13 +49,53 @@ pub fn clear_refresh(secure: bool) -> HeaderValue {
 /// cookies are treated as none, so an injected duplicate cannot pick which
 /// token is used.
 pub fn read_refresh(headers: &HeaderMap) -> Option<String> {
+    read_single(headers, REFRESH_COOKIE)
+}
+
+/// Name of the OpenID Connect binding cookie.
+pub const OAUTH_COOKIE: &str = "school_oauth";
+/// Path of the OpenID Connect binding cookie.
+pub const OAUTH_COOKIE_PATH: &str = "/api/auth/oauth";
+
+/// Builds the `Set-Cookie` value that binds a sign-in to this browser.
+pub fn set_oauth_binding(value: &str, max_age: Duration, secure: bool) -> HeaderValue {
+    let seconds = i64::try_from(max_age.as_secs()).unwrap_or(i64::MAX);
+    render_oauth(value, time::Duration::seconds(seconds), secure)
+}
+
+/// Builds the `Set-Cookie` value that removes the binding cookie.
+pub fn clear_oauth_binding(secure: bool) -> HeaderValue {
+    render_oauth("", time::Duration::ZERO, secure)
+}
+
+/// Returns the binding cookie sent by the client, if exactly one is present.
+pub fn read_oauth_binding(headers: &HeaderMap) -> Option<String> {
+    read_single(headers, OAUTH_COOKIE)
+}
+
+/// Renders the binding cookie with its fixed security attributes.
+fn render_oauth(value: &str, max_age: time::Duration, secure: bool) -> HeaderValue {
+    let cookie = Cookie::build((OAUTH_COOKIE, value))
+        .http_only(true)
+        .secure(secure)
+        .same_site(SameSite::Lax)
+        .path(OAUTH_COOKIE_PATH)
+        .max_age(max_age)
+        .build();
+    HeaderValue::from_str(&cookie.to_string()).unwrap_or_else(|_| {
+        HeaderValue::from_static("school_oauth=; Max-Age=0; Path=/api/auth/oauth")
+    })
+}
+
+/// Returns the value of cookie `name` when exactly one non-empty copy is sent.
+fn read_single(headers: &HeaderMap, name: &str) -> Option<String> {
     let mut found = None;
     for value in headers.get_all(header::COOKIE) {
         let Ok(value) = value.to_str() else {
             continue;
         };
         for cookie in Cookie::split_parse(value).flatten() {
-            if cookie.name() == REFRESH_COOKIE {
+            if cookie.name() == name {
                 if found.is_some() {
                     return None;
                 }
@@ -150,6 +196,30 @@ mod tests {
         );
         assert_eq!(
             read_refresh(&headers(&["school_refresh=a", "school_refresh=b"])),
+            None
+        );
+    }
+
+    #[test]
+    fn oauth_binding_cookie_is_lax_short_lived_and_scoped() {
+        let parts = attributes(&set_oauth_binding("bind", Duration::from_secs(600), true));
+        assert_eq!(parts[0], "school_oauth=bind");
+        for expected in [
+            "HttpOnly",
+            "SameSite=Lax",
+            "Secure",
+            "Path=/api/auth/oauth",
+            "Max-Age=600",
+        ] {
+            assert!(parts.iter().any(|p| p == expected), "missing {expected}");
+        }
+        assert!(attributes(&clear_oauth_binding(true)).contains(&"Max-Age=0".to_owned()));
+        assert_eq!(
+            read_oauth_binding(&headers(&["school_refresh=a; school_oauth=b"])).as_deref(),
+            Some("b")
+        );
+        assert_eq!(
+            read_oauth_binding(&headers(&["school_oauth=a", "school_oauth=b"])),
             None
         );
     }
