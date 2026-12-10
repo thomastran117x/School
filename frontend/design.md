@@ -249,7 +249,7 @@ Before merging a new page or major UI change:
 - Confirm institutional branding and whether any school-specific colours, logos, or typography are authorized.
 - Confirm supported course filters and prerequisite information before designing controls.
 - Confirm whether acceptance is a final decision or a precursor to enrolment.
-- Confirm backend auth transport and CSRF strategy before finalizing the frontend session architecture.
+- ~~Confirm backend auth transport and CSRF strategy.~~ Decided: the access token is held in memory and sent as a bearer token. The refresh token is an HttpOnly `SameSite=Strict` cookie scoped to `/api/auth`. Cookie routes require `X-CSRF-Protection: 1`. The browser calls the API directly with CORS credentials. See `frontend/README.md`.
 - Decide whether admin users require a persistent sidebar as their workflow grows.
 
 **North star:** An interface should look intentionally designed because its information, typography, spacing, and interactions are coherent—not because it uses more effects.

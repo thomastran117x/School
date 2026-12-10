@@ -35,6 +35,18 @@ The easiest way to deploy your Next.js app is to use the [Vercel Platform](https
 
 Check out our [Next.js deployment documentation](https://nextjs.org/docs/app/building-your-application/deploying) for more details.
 
+## Authentication and the API
+
+The browser calls the Rust API directly, configured by `NEXT_PUBLIC_API_BASE_URL` (copy `.env.example` to `.env.local`; the value is inlined at build time).
+
+- The **access token** from `POST /api/auth/login` or `/refresh` is kept in memory only (`src/lib/auth/session.tsx`). It is never put in localStorage, sessionStorage, a JS-readable cookie or a URL. A reload restores the session with one silent refresh.
+- The **refresh token** is an `HttpOnly; SameSite=Strict` cookie that the API sets and rotates. JavaScript never sees it. Requests use `credentials: "include"`, and refresh and logout send `X-CSRF-Protection: 1`.
+- Refresh is single-flight within a tab and across tabs (Web Locks API). The API treats a reused refresh token as theft and ends the session.
+- The backend must allow this origin with credentials: `CORS_ALLOWED_ORIGINS=http://localhost:3040` and `CORS_ALLOW_CREDENTIALS=true`. The frontend and API must share a site (two `localhost` ports, or `app.` / `api.` subdomains). Safari does not treat `http://localhost` as secure, so with Safari run the API with `APP_ENV=development` and `AUTH_REFRESH_COOKIE_SECURE=false`.
+- Roles only choose the landing page (`/student`, `/admin`); the API authorizes every request.
+
+Code layout follows `design.md` §10: `src/components/ui/` (primitives), `src/lib/api/` (typed client and error translation), `src/lib/auth/` (session), and `src/features/auth/` (screens).
+
 ## Checks
 
 Run from `frontend/`; CI (`.github/workflows/frontend-ci.yml`) runs each as a separate job:
