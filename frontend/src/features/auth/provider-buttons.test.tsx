@@ -33,26 +33,26 @@ describe("ProviderButtons", () => {
     expect(screen.getByRole("button", { name: "Opening Google…" })).toBeDisabled();
   });
 
-  it("sends the access token for account intents", async () => {
-    vi.spyOn(navigation, "assign").mockImplementation(() => {});
-    const api = mockApi({
-      "/api/auth/oauth/microsoft/start": () => json(200, { authorization_url: "https://x" }),
-    });
+  it("uses the caller's own start and stays put when it resolves to null", async () => {
+    const assign = vi.spyOn(navigation, "assign").mockImplementation(() => {});
+    const start = vi.fn().mockResolvedValueOnce(null);
+    const onStart = vi.fn();
     const user = userEvent.setup();
     render(
       <ProviderButtons
         providers={["microsoft"]}
-        intent="reauthenticate"
-        accessToken="a.b.c"
+        start={start}
+        onStart={onStart}
         label={(name) => `Confirm with ${name}`}
       />,
     );
 
     await user.click(screen.getByRole("button", { name: "Confirm with Microsoft" }));
 
-    const [, init] = api.callsTo("/api/auth/oauth/microsoft/start")[0];
-    expect((init?.headers as Record<string, string>).Authorization).toBe("Bearer a.b.c");
-    expect(api.bodyOf("/api/auth/oauth/microsoft/start")).toEqual({ intent: "reauthenticate" });
+    expect(start).toHaveBeenCalledWith("microsoft");
+    expect(onStart).not.toHaveBeenCalled();
+    expect(assign).not.toHaveBeenCalled();
+    expect(screen.queryByRole("alert")).not.toBeInTheDocument();
   });
 
   it("explains an unavailable provider and re-enables the buttons", async () => {

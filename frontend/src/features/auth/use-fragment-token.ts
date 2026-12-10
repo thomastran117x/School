@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 
 /**
  * Reads `#token=…` from the address bar once, then removes it.
@@ -11,7 +11,11 @@ import { useEffect, useState } from "react";
  */
 export function useFragmentToken(): string | null | undefined {
   const [token, setToken] = useState<string | null | undefined>(undefined);
+  // Strict Mode runs mount effects twice; by then the fragment is already gone.
+  const read = useRef(false);
   useEffect(() => {
+    if (read.current) return;
+    read.current = true;
     const fragment = new URLSearchParams(window.location.hash.replace(/^#/, ""));
     const value = fragment.get("token");
     if (window.location.hash) {
@@ -21,8 +25,6 @@ export function useFragmentToken(): string | null | undefined {
         window.location.pathname + window.location.search,
       );
     }
-    // Reading the address bar is a one-time external sync on mount.
-    // eslint-disable-next-line react-hooks/set-state-in-effect
     setToken(value && /^[A-Za-z0-9_-]{1,128}$/.test(value) ? value : null);
   }, []);
   return token;

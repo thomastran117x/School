@@ -1,5 +1,6 @@
 import { render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
+import { StrictMode } from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { apiError, json, mockApi, noContent } from "@/test/api-mock";
@@ -45,6 +46,16 @@ describe("VerifyEmail", () => {
     expect(String(api.callsTo("/api/auth/verify-email")[0][0])).not.toContain(TOKEN);
   });
 
+  it("redeems the token once when Strict Mode replays effects", async () => {
+    visit(`/verify-email#token=${TOKEN}`);
+    const api = mockApi({ "/api/auth/verify-email": () => noContent() });
+    render(<VerifyEmail />, { wrapper: StrictMode });
+
+    expect(await screen.findByText("Your email address is confirmed.")).toBeInTheDocument();
+    expect(api.callsTo("/api/auth/verify-email")).toHaveLength(1);
+    expect(api.bodyOf("/api/auth/verify-email")).toEqual({ token: TOKEN });
+  });
+
   it("offers a new link when the token is invalid", async () => {
     visit(`/verify-email#token=${TOKEN}`);
     mockApi({ "/api/auth/verify-email": () => apiError(400, "invalid_token") });
@@ -85,6 +96,21 @@ describe("ResetPasswordForm", () => {
     });
     expect(window.location.hash).toBe("");
     expect(setItem).not.toHaveBeenCalled();
+  });
+
+  it("keeps the token when Strict Mode replays effects", async () => {
+    visit(`/reset-password#token=${TOKEN}`);
+    const api = mockApi({ "/api/auth/reset-password": () => noContent() });
+    const user = userEvent.setup();
+    render(<ResetPasswordForm />, { wrapper: StrictMode });
+
+    await user.type(await screen.findByLabelText("New password"), "a brand new passphrase");
+    await user.type(screen.getByLabelText("Confirm new password"), "a brand new passphrase");
+    await user.click(screen.getByRole("button", { name: "Set new password" }));
+
+    await waitFor(() => expect(api.callsTo("/api/auth/reset-password")).toHaveLength(1));
+    expect(api.bodyOf("/api/auth/reset-password")).toMatchObject({ token: TOKEN });
+    expect(window.location.hash).toBe("");
   });
 
   it("checks the confirmation and the password rule locally", async () => {

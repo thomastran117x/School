@@ -56,8 +56,13 @@ pub(crate) struct ProviderConfig {
 impl ProviderConfig {
     /// Builds the authorization URL the browser is sent to.
     ///
-    /// A `fresh_login` asks the provider to authenticate the user again rather
-    /// than reuse its session (`prompt=login`, plus `max_age=0` for Google).
+    /// A `fresh_login` asks the provider to authenticate the user again rather than
+    /// reuse its session, and to say when it last did. The browser can edit this URL,
+    /// so it is only a request: the callback decides by the signed `auth_time`.
+    ///
+    /// Microsoft honours `prompt=login`, and sends `auth_time` once it is configured
+    /// as an optional claim. Google has no `prompt=login`; it sends `auth_time` when
+    /// asked through `claims` and "Session age claims" is enabled for the app.
     pub(crate) fn authorization_url(
         &self,
         state: &str,
@@ -75,14 +80,15 @@ impl ProviderConfig {
             .append_pair("nonce", nonce)
             .append_pair("code_challenge", challenge)
             .append_pair("code_challenge_method", "S256");
-        if fresh_login {
-            url.query_pairs_mut().append_pair("prompt", "login");
-            if self.provider == Provider::Google {
-                url.query_pairs_mut().append_pair("max_age", "0");
-            }
-        } else {
+        let prompt = match self.provider {
+            Provider::Microsoft if fresh_login => "login",
+            Provider::Google | Provider::Microsoft => "select_account",
+        };
+        url.query_pairs_mut().append_pair("prompt", prompt);
+        if fresh_login && self.provider == Provider::Google {
             url.query_pairs_mut()
-                .append_pair("prompt", "select_account");
+                .append_pair("max_age", "0")
+                .append_pair("claims", r#"{"id_token":{"auth_time":{"essential":true}}}"#);
         }
         url
     }
@@ -101,6 +107,28 @@ impl ProviderConfig {
             }
             Provider::Microsoft => tenant.is_some_and(|tenant| {
                 is_guid(tenant) && issuer == format!("{}/{tenant}/v2.0", self.settings.issuer)
+            }),
+        }
+    }
+
+    /// Whether a key published for `key_issuer` may sign a token with this `iss`
+    /// and `tid`.
+    ///
+    /// Microsoft's shared key set holds keys for every tenant (`issuer` contains the
+    /// placeholder `{tenantid}`) and keys for one tenant only, such as personal
+    /// accounts. A key must never vouch for another tenant, so the key's issuer,
+    /// with the token's tenant filled in, must equal the token's. A Microsoft key
+    /// without an issuer is refused. Google's keys have no such scope.
+    pub(crate) fn accepts_signing_key(
+        &self,
+        key_issuer: Option<&str>,
+        issuer: &str,
+        tenant: Option<&str>,
+    ) -> bool {
+        match self.provider {
+            Provider::Google => true,
+            Provider::Microsoft => key_issuer.zip(tenant).is_some_and(|(key_issuer, tenant)| {
+                key_issuer.replace("{tenantid}", tenant) == issuer
             }),
         }
     }
@@ -190,8 +218,16 @@ mod tests {
         assert!(pairs.contains(&("prompt".to_owned(), "select_account".to_owned())));
         let fresh = google(GOOGLE_ISSUER).authorization_url("st", "ch", "no", true);
         let fresh: Vec<(String, String)> = fresh.query_pairs().into_owned().collect();
-        assert!(fresh.contains(&("prompt".to_owned(), "login".to_owned())));
+        assert!(fresh.contains(&("prompt".to_owned(), "select_account".to_owned())));
         assert!(fresh.contains(&("max_age".to_owned(), "0".to_owned())));
+        assert!(fresh.contains(&(
+            "claims".to_owned(),
+            r#"{"id_token":{"auth_time":{"essential":true}}}"#.to_owned()
+        )));
+        let microsoft = config(Provider::Microsoft, "https://login.microsoftonline.com")
+            .authorization_url("st", "ch", "no", true);
+        let microsoft: Vec<(String, String)> = microsoft.query_pairs().into_owned().collect();
+        assert!(microsoft.contains(&("prompt".to_owned(), "login".to_owned())));
     }
 
     #[test]
@@ -234,6 +270,27 @@ mod tests {
             microsoft.tenant(Some(organization.to_owned())).as_deref(),
             Some(organization)
         );
+    }
+
+    #[test]
+    fn microsoft_signing_keys_are_limited_to_their_issuer() {
+        let microsoft = config(Provider::Microsoft, "https://login.microsoftonline.com");
+        let personal = "9188040d-6c67-4c5b-b112-36a304b66dad";
+        let organization = "72f988bf-86f1-41af-91ab-2d7cd011db47";
+        let issuer = |tenant: &str| format!("https://login.microsoftonline.com/{tenant}/v2.0");
+        let accepts = |key: Option<&str>, tenant: &str| {
+            microsoft.accepts_signing_key(key, &issuer(tenant), Some(tenant))
+        };
+
+        let shared = issuer("{tenantid}");
+        assert!(accepts(Some(&shared), personal));
+        assert!(accepts(Some(&shared), organization));
+        let consumer = issuer(personal);
+        assert!(accepts(Some(&consumer), personal));
+        assert!(!accepts(Some(&consumer), organization));
+        assert!(!accepts(None, organization));
+        assert!(!microsoft.accepts_signing_key(Some(&shared), &issuer(organization), None));
+        assert!(google(GOOGLE_ISSUER).accepts_signing_key(None, GOOGLE_ISSUER, None));
     }
 
     #[test]

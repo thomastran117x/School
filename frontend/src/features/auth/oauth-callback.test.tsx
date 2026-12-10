@@ -65,7 +65,7 @@ describe("OAuthCallback", () => {
     expect(api.fetchMock).not.toHaveBeenCalled();
   });
 
-  it.each(["linked", "already_linked", "reauthenticated", "wrong_account"])(
+  it.each(["linked", "already_linked", "reauthenticated", "wrong_account", "fresh_login_required"])(
     "sends %s to account settings",
     async (result) => {
       mockApi({});

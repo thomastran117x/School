@@ -53,19 +53,19 @@ The browser calls the Rust API directly, configured by `NEXT_PUBLIC_API_BASE_URL
 | `/verify-email#token=…` | Opened from the verification email. The token is read from the URL **fragment**, removed from the address bar at once, and posted to the API; it is never put in a query string or storage. Expired links offer a new one. |
 | `/forgot-password` | Request a reset email (`?email=` prefills it). The confirmation never says whether an account exists. |
 | `/reset-password#token=…` | Choose a new password from the reset email; on success goes to `/login?reason=password-reset`. |
-| `/auth/callback?result=…` | Where the API sends the browser after Google or Microsoft. `signed_in` restores the session from the refresh cookie the API just set; `linked`, `already_linked`, `reauthenticated` and `wrong_account` continue to `/account`; every other result (`denied`, `expired`, `conflict`, `email_required`, `account_unavailable`, `unsupported_tenant`, `unavailable`, `failed`) is explained in plain language. |
+| `/auth/callback?result=…` | Where the API sends the browser after Google or Microsoft. `signed_in` restores the session from the refresh cookie the API just set; `linked`, `already_linked`, `reauthenticated`, `wrong_account` and `fresh_login_required` continue to `/account`; every other result (`denied`, `expired`, `conflict`, `email_required`, `account_unavailable`, `unsupported_tenant`, `unavailable`, `failed`) is explained in plain language. |
 
 - **Provider buttons** ("Continue with Google", "Continue with Microsoft") are shown only for providers listed in `NEXT_PUBLIC_OAUTH_PROVIDERS` (comma-separated, inlined at build time), which must match the providers configured on the API. A click calls `POST /api/auth/oauth/{provider}/start` (with the CSRF header) and then navigates to the returned provider URL; codes, tokens and PKCE values never pass through JavaScript.
 - An email that already has an account is never merged with a provider identity: the callback explains how to sign in the usual way and link the provider from account settings.
 
 ### Account settings (`/account`)
 
-A client-guarded page: it resumes the session on load (anonymous visitors go to `/login?reason=expired`), and a `401` mid-session gets one silent refresh before the same redirect. Everything shown comes from the API (`GET /api/users/me` and `/api/users/me/sign-in-methods`).
+A client-guarded page: it resumes the session on load (anonymous visitors go to `/login?reason=expired`), and a `401` mid-session gets one silent refresh before the same redirect. If the refresh fails because of an outage, the user stays on the page with an error and can try again; only a refused refresh means signed out. Everything shown comes from the API (`GET /api/users/me` and `/api/users/me/sign-in-methods`).
 
 - **Profile:** edit the display name; the success message appears only after the server answers. The email address is read-only; an unconfirmed address shows "Send a new link".
 - **Sign-in methods:** password users get "Reset password" (the forgot-password flow, prefilled). Google and Microsoft can be added or removed. Removing the only way to sign in is disabled here and refused by the API (`409`).
 - **Delete account:** a separate danger section that states the consequences. A dialog (native `<dialog>`: focus moves in, Escape closes, focus returns) asks for the password, or a fresh Google or Microsoft sign-in for accounts without one, then an explicit acknowledgement. Only after the API's `204` does it forget the session and go to `/login?reason=account-deleted`.
-- **Provider round trips:** confirming identity with a provider leaves the page. The pending action (only its kind and provider, never a secret) waits in `sessionStorage` and resumes when the browser comes back with `?oauth=reauthenticated`.
+- **Provider round trips:** confirming identity with a provider leaves the page. The pending action (only its kind and provider, never a secret) waits in `sessionStorage` and resumes when the browser comes back with `?oauth=reauthenticated`. `fresh_login_required` means the provider reused an older sign-in; the page asks the user to sign out of the provider and confirm again.
 
 Code layout follows `design.md` §10: `src/components/ui/` (primitives), `src/lib/api/` (typed client and error translation), `src/lib/auth/` (session), and `src/features/auth/` (screens).
 
