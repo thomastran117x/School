@@ -73,6 +73,11 @@ assert_schema_contract() {
         "SELECT GROUP_CONCAT(table_name) FROM information_schema.columns WHERE table_schema = DATABASE() AND column_name = 'password_hash';"
 
     assert_scalar \
+        "the default session version" \
+        "int unsigned NO 0" \
+        "SELECT CONCAT_WS(' ', column_type, is_nullable, column_default) FROM information_schema.columns WHERE table_schema = DATABASE() AND table_name = 'users' AND column_name = 'session_version';"
+
+    assert_scalar \
         "audit-preserving foreign keys" \
         "3" \
         "SELECT COUNT(*) FROM information_schema.referential_constraints WHERE constraint_schema = DATABASE() AND constraint_name IN ('fk_courses_owner', 'fk_course_memberships_course', 'fk_course_memberships_user') AND update_rule = 'RESTRICT' AND delete_rule = 'RESTRICT';"
