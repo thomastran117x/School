@@ -261,6 +261,7 @@ All keys are built with `Key::new(KeyNamespace, id)` as `app:v1:<namespace>:<id>
 | `MailDeadLetter` | `app:v1:mail_dead_letter:` | 30 days | Messages that exhausted their delivery attempts |
 | `EmailToken` | `app:v1:email_token:` | `EMAIL_VERIFICATION_TTL_SECONDS` / `PASSWORD_RESET_TTL_SECONDS` | One verification or reset token, keyed by its SHA-256 hash |
 | `EmailTokenUser` | `app:v1:email_token_user:` | same as the token | Pointer to a user's current token per purpose, so a new link replaces the old one |
+| `MailCooldown` | `app:v1:mail_cooldown:` | 60 seconds (links) / 15 minutes (notices) | Per-account, per-kind send cooldown |
 
 ### Redis operations
 
@@ -270,7 +271,7 @@ Refresh sessions are auth-critical and share Redis with disposable caches. Full 
 
 Transactional email goes through an outbox, so a slow or failed SMTP relay never delays or fails an API request. Code lives in `crates/api/src/features/mail/`.
 
-- **Enqueue.** The API appends `{kind, user, enqueued_at}` to the `app:v1:mail_outbox:stream` Redis stream (`XADD … MAXLEN ~ 10000`). Kinds are `verify_email`, `password_reset`, `account_exists` and `oauth_only_recovery`. Entries hold no address and no token.
+- **Enqueue.** The API appends `{kind, user, enqueued_at}` to the `app:v1:mail_outbox:stream` Redis stream (`XADD … MAXLEN ~ 10000`), in one script with a per-account, per-kind cooldown (`app:v1:mail_cooldown:*`): a second request inside the cooldown queues nothing. Kinds are `verify_email`, `password_reset`, `account_exists` and `oauth_only_recovery`. Entries hold no address and no token.
 - **Deliver.** `backend-api worker` reads the stream through the `mail-workers` consumer group (`XREADGROUP`). For each entry it re-reads the account from MySQL and skips messages the account no longer needs (for example, a verification link for an already-verified account). It then mints any one-time token, renders the message (plain text plus HTML, Canadian English) and sends it over SMTP. Run any number of workers; the group gives each entry to one of them.
 - **Tokens.** Verification and reset tokens are minted when the message is sent: 256 random bits, stored only as a SHA-256 hash with a TTL, with the user id and a fingerprint of the destination address. Issuing a token for a user and purpose replaces the previous one, so only the newest link works. Links carry the token in the URL fragment (`/verify-email#token=…`, `/reset-password#token=…`), which browsers never send to a server or in a `Referer`.
 - **Retry.** A failed send (an SMTP `4xx`, a timeout, or MySQL or the token store being unavailable) leaves the entry pending. The worker claims entries idle for 60 seconds (`XPENDING` + `XCLAIM`) and tries again; Redis counts the deliveries. A resent message carries a fresh token.
@@ -299,7 +300,7 @@ Transactional email goes through an outbox, so a slow or failed SMTP relay never
 
 ### Authentication API
 
-Routes live in `crates/api/src/features/auth/` and are mounted below `/api/auth`. Credential routes (signup, login) sit behind the fail-closed `auth_ip` limit and also consume one `auth_account` token for the normalized address. Cookie routes (refresh, logout) keep only the general limit: they are authorized by an unguessable 256-bit token plus the CSRF header, and a strict per-IP budget would throttle every user behind a shared campus NAT on each page load. Responses set `Cache-Control: no-store`. A MySQL or Redis outage returns `503` `service_unavailable`, and no partial state is left behind.
+Routes live in `crates/api/src/features/auth/` and are mounted below `/api/auth`. Credential routes (signup, login, and the verification and recovery routes) sit behind the fail-closed `auth_ip` limit and also consume one `auth_account` token for the normalized address. Cookie routes (refresh, logout) keep only the general limit: they are authorized by an unguessable 256-bit token plus the CSRF header, and a strict per-IP budget would throttle every user behind a shared campus NAT on each page load. Responses set `Cache-Control: no-store`. A MySQL or Redis outage returns `503` `service_unavailable`, and no partial state is left behind.
 
 **Token transport.** The access token is returned in the JSON body. Browsers keep it in memory only and send it as `Authorization: Bearer`. The refresh token is never in a body; it travels only in the `school_refresh` cookie: `HttpOnly; Secure; SameSite=Strict; Path=/api/auth`, no `Domain`, and `Max-Age` set to the session lifetime. The browser calls the API origin directly with `credentials: "include"`. That requires:
 
@@ -317,7 +318,8 @@ Routes live in `crates/api/src/features/auth/` and are mounted below `/api/auth`
 - Response: `202 Accepted` with `{"status":"verification_pending"}` for **every** valid request, including an address that is already registered. The password is hashed in both cases, so neither the body nor the timing reveals whether an account exists. No session or cookie is issued.
 - Atomicity: the `users` and `local_credentials` rows are inserted in one transaction. Concurrent signups for one address are decided by `uq_users_normalized_email`: exactly one wins and the others are treated as duplicates.
 - Errors: `400` for non-JSON, `422` for invalid fields, `429`/`503` from the rate limiter, `503` `service_unavailable` when MySQL is unavailable.
-- **Unverified accounts.** Verification email delivery is owned by AUTH-13 (#39) and is not sent yet. It will hook into `DefaultAuthService::signup` after the account is created. If delivery fails, the account stays `UNVERIFIED` and the user can request a new link. Unverified accounts may sign in; responses expose `email_verified: false`, and AUTH-13 gates sensitive operations on verification.
+- **Mail.** A new account is sent a verification link ([Mail delivery](#mail-delivery)). A signup with an already registered address sends that address's owner a "you already have an account" notice instead, so the real owner learns of it while the caller sees the same `202`. Queuing never fails the request: if the outbox is down, the account is still created and the user can ask for a new link.
+- **Unverified accounts.** Unverified accounts may sign in; responses expose `email_verified: false`. No operation is gated on verification yet. Features that need a confirmed address check `email_verified` from MySQL (for example through `ActiveAccount`).
 
 **`POST /api/auth/login`** exchanges email and password for tokens.
 
@@ -356,6 +358,14 @@ Routes live in `crates/api/src/features/auth/` and are mounted below `/api/auth`
 - When refresh returns `401`, the session is over: send the user to sign in.
 - When it returns `503`, keep the user on the page and retry with backoff. The cookie is still valid, or was already replaced by the successor. If Redis stays down, users cannot refresh or log out, and must sign in again once it recovers if their session expired meanwhile.
 - Access tokens keep working during a Redis outage until they expire, because they are verified without Redis.
+
+**Email verification and password reset** (`features/auth/recovery.rs`). These routes take no cookie and need no CSRF header. They sit behind the fail-closed `auth_ip` limit, and the two that name an address also consume one `auth_account` token for it. Links are single-use, expire (`EMAIL_VERIFICATION_TTL_SECONDS`, default 24 hours; `PASSWORD_RESET_TTL_SECONDS`, default 30 minutes), are bound to one purpose, and stop working if the account's address changes or the account is closed. Requesting a new link invalidates the previous one.
+
+- **`POST /api/auth/verify-email`** `{"token"}` redeems a verification link. `204`; an `UNVERIFIED` account becomes `ACTIVE`, and an already verified account is unchanged. `400` `invalid_token` ("this link is invalid or has expired") for an unknown, expired, reused, wrong-purpose or mismatched link; the causes are not distinguished.
+- **`POST /api/auth/resend-verification`** `{"email"}` queues a new verification link when the address belongs to an unverified account.
+- **`POST /api/auth/forgot-password`** `{"email"}` queues a reset link when the address belongs to an account that may sign in and has a password. An account that signs in only with Google or Microsoft is instead sent a message explaining how it signs in, never a link.
+- Both address routes return `202` `{"status":"accepted"}` for **every** valid address, known or not, and whether or not mail could be queued, so neither the body nor the status reveals an account. A per-account cooldown (60 seconds for links, 15 minutes for notices a third party can trigger) stops one inbox being flooded; a suppressed request still returns `202`.
+- **`POST /api/auth/reset-password`** `{"token", "password"}` sets a new password. The password must meet the signup policy (`422` otherwise, without spending the link). In order, the service checks the link without spending it, hashes the password, revokes **every** refresh session, spends the link (exactly one of several concurrent requests wins), stores the new hash and revokes sessions once more, so no session opened with the old password survives. `204` on success; an `UNVERIFIED` account also becomes `ACTIVE`, because receiving the link proved control of the address. `400` `invalid_token` for an unusable link. `503` when Redis or MySQL is unavailable; if Redis fails before the link is spent, the same link can be retried.
 
 **`GET /api/users/me`** (`features/users/`) returns the caller's own profile.
 

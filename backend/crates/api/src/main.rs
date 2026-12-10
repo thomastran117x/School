@@ -26,12 +26,13 @@ use anyhow::Context;
 use features::{
     auth::{
         access_token::AccessTokenService, email_token::RedisEmailTokenStore,
-        identity::MySqlIdentityStore, password::PasswordHashing,
+        identity::MySqlIdentityStore, password::PasswordHashing, recovery::DefaultRecoveryService,
         refresh_store::RedisRefreshSessionStore, service::DefaultAuthService,
     },
     courses::cache::CourseCache,
     health::DatastoreHealthService,
     mail::{
+        outbox::RedisMailOutbox,
         queue::RedisMailQueue,
         sender::SmtpMailSender,
         templates::Templates,
@@ -131,11 +132,24 @@ async fn serve(settings: config::Settings) -> anyhow::Result<()> {
         "access token service ready"
     );
     let identities = Arc::new(MySqlIdentityStore::new(database.clone()));
+    let passwords = PasswordHashing::new();
+    let outbox = Arc::new(RedisMailOutbox::new(redis.clone()));
     let auth = Arc::new(DefaultAuthService::new(
         identities.clone(),
-        PasswordHashing::new(),
+        passwords.clone(),
         refresh_sessions.clone(),
         access_tokens.clone(),
+        outbox.clone(),
+    ));
+    let recovery = Arc::new(DefaultRecoveryService::new(
+        identities.clone(),
+        Arc::new(RedisEmailTokenStore::new(
+            redis.clone(),
+            settings.email_tokens,
+        )),
+        outbox,
+        passwords,
+        refresh_sessions.clone(),
     ));
     let users = Arc::new(DefaultUserService::new(identities));
     let course_cache = Arc::new(CourseCache::new(
@@ -166,6 +180,7 @@ async fn serve(settings: config::Settings) -> anyhow::Result<()> {
         refresh_sessions,
         access_tokens,
         auth,
+        recovery,
         users,
         course_cache,
         metrics: metrics.clone(),

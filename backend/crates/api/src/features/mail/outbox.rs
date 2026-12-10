@@ -1,10 +1,25 @@
 //! Producer side of the mail outbox.
 
+use std::time::Duration;
+
 use async_trait::async_trait;
 use sea_orm::prelude::Uuid;
 use thiserror::Error;
 
-use crate::infrastructure::{Key, KeyNamespace, RedisClient, RedisError};
+use crate::infrastructure::{Cache, Key, KeyNamespace, RedisClient, RedisError};
+
+/// Appends a job unless the recipient's cooldown for that kind is still running.
+///
+/// KEYS: outbox stream, cooldown. ARGV: cooldown ms, max length, kind, user id,
+/// enqueued-at ms, stream TTL seconds. Returns 1 when queued, 0 when suppressed.
+const ENQUEUE: &str = r"
+if not redis.call('SET', KEYS[2], '1', 'NX', 'PX', ARGV[1]) then
+  return 0
+end
+redis.call('XADD', KEYS[1], 'MAXLEN', '~', ARGV[2], '*', 'kind', ARGV[3], 'user', ARGV[4], 'enqueued_at', ARGV[5])
+redis.call('EXPIRE', KEYS[1], ARGV[6])
+return 1
+";
 
 /// Approximate number of entries kept in each mail stream (`XADD MAXLEN ~`).
 pub(crate) const STREAM_MAX_LEN: usize = 10_000;
@@ -30,6 +45,17 @@ impl MailKind {
             Self::PasswordReset => "password_reset",
             Self::AccountExists => "account_exists",
             Self::OAuthOnlyRecovery => "oauth_only_recovery",
+        }
+    }
+
+    /// Minimum time between two messages of this kind to one account.
+    ///
+    /// Link-bearing messages allow a prompt resend; notices that a third party can
+    /// trigger (a signup or reset with someone else's address) are rarer.
+    pub(crate) const fn cooldown(self) -> Duration {
+        match self {
+            Self::VerifyEmail | Self::PasswordReset => Duration::from_secs(60),
+            Self::AccountExists | Self::OAuthOnlyRecovery => Duration::from_secs(15 * 60),
         }
     }
 
@@ -63,22 +89,35 @@ pub(crate) enum MailError {
     Unavailable,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// Result of an enqueue request.
+pub(crate) enum Enqueued {
+    /// The job was appended to the outbox.
+    Queued,
+    /// A message of the same kind went to this account within its
+    /// [`MailKind::cooldown`]; nothing was queued.
+    CoolingDown,
+}
+
 #[async_trait]
 /// Enqueues messages for the mail worker.
 pub(crate) trait MailOutbox: Send + Sync {
-    /// Appends `job` to the outbox.
-    async fn enqueue(&self, job: MailJob) -> Result<(), MailError>;
+    /// Appends `job` to the outbox unless its kind's cooldown for the account is
+    /// still running.
+    async fn enqueue(&self, job: MailJob) -> Result<Enqueued, MailError>;
 }
 
 /// Redis-stream implementation of [`MailOutbox`].
 pub(crate) struct RedisMailOutbox {
-    redis: RedisClient,
+    cache: Cache,
 }
 
 impl RedisMailOutbox {
     /// Creates an outbox on the shared Redis connection.
     pub(crate) fn new(redis: RedisClient) -> Self {
-        Self { redis }
+        Self {
+            cache: Cache::new(redis),
+        }
     }
 }
 
@@ -94,38 +133,34 @@ pub(crate) fn dead_letter_key() -> Key {
 
 #[async_trait]
 impl MailOutbox for RedisMailOutbox {
-    async fn enqueue(&self, job: MailJob) -> Result<(), MailError> {
-        let key = outbox_key().as_str().to_owned();
-        let ttl = KeyNamespace::MailOutbox.default_ttl().as_secs();
-        let enqueued_at = unix_millis();
-        self.redis
-            .run(move |mut connection| {
-                Box::pin(async move {
-                    redis::pipe()
-                        .atomic()
-                        .cmd("XADD")
-                        .arg(&key)
-                        .arg("MAXLEN")
-                        .arg("~")
-                        .arg(STREAM_MAX_LEN)
-                        .arg("*")
-                        .arg("kind")
-                        .arg(job.kind.as_str())
-                        .arg("user")
-                        .arg(job.user_id.to_string())
-                        .arg("enqueued_at")
-                        .arg(enqueued_at)
-                        .ignore()
-                        .cmd("EXPIRE")
-                        .arg(&key)
-                        .arg(ttl)
-                        .ignore()
-                        .query_async::<()>(&mut connection)
-                        .await
-                })
-            })
+    async fn enqueue(&self, job: MailJob) -> Result<Enqueued, MailError> {
+        let cooldown = Key::new(
+            KeyNamespace::MailCooldown,
+            &format!("{}.{}", job.kind.as_str(), job.user_id.simple()),
+        )
+        .expect("kind and uuid form a valid key id");
+        let cooldown_ms = u64::try_from(job.kind.cooldown().as_millis()).unwrap_or(u64::MAX);
+        let queued = self
+            .cache
+            .eval::<i64>(
+                ENQUEUE,
+                &[&outbox_key(), &cooldown],
+                &[
+                    cooldown_ms.to_string(),
+                    STREAM_MAX_LEN.to_string(),
+                    job.kind.as_str().to_owned(),
+                    job.user_id.to_string(),
+                    unix_millis().to_string(),
+                    KeyNamespace::MailOutbox.default_ttl().as_secs().to_string(),
+                ],
+            )
             .await
-            .map_err(|error| unavailable("enqueue", error))
+            .map_err(|error| unavailable("enqueue", error))?;
+        Ok(if queued == 1 {
+            Enqueued::Queued
+        } else {
+            Enqueued::CoolingDown
+        })
     }
 }
 
@@ -161,12 +196,12 @@ pub(crate) mod tests {
 
     #[async_trait]
     impl MailOutbox for FakeOutbox {
-        async fn enqueue(&self, job: MailJob) -> Result<(), MailError> {
+        async fn enqueue(&self, job: MailJob) -> Result<Enqueued, MailError> {
             if self.unavailable {
                 return Err(MailError::Unavailable);
             }
             self.jobs.lock().unwrap().push(job);
-            Ok(())
+            Ok(Enqueued::Queued)
         }
     }
 

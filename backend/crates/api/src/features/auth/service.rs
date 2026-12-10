@@ -19,7 +19,10 @@ use super::{
     password::{PasswordError, PasswordHashing},
     refresh_store::{IssuedSession, RefreshSessionStore, RefreshStoreError, RotationOutcome},
 };
-use crate::error::AppError;
+use crate::{
+    error::AppError,
+    features::mail::outbox::{Enqueued, MailJob, MailKind, MailOutbox},
+};
 
 /// A validated public signup.
 pub struct Signup {
@@ -154,28 +157,46 @@ pub trait AuthService: Send + Sync {
     async fn logout_all(&self, user_id: Uuid) -> Result<(), AuthError>;
 }
 
-/// [`AuthService`] over MySQL identities, Argon2id, Redis sessions and JWTs.
+/// [`AuthService`] over MySQL identities, Argon2id, Redis sessions, JWTs and the
+/// mail outbox.
 pub struct DefaultAuthService {
     identities: Arc<dyn IdentityStore>,
     passwords: PasswordHashing,
     sessions: Arc<dyn RefreshSessionStore>,
     tokens: Arc<AccessTokenService>,
+    outbox: Arc<dyn MailOutbox>,
 }
 
 impl DefaultAuthService {
     /// Creates the service from its collaborators.
-    pub fn new(
+    pub(crate) fn new(
         identities: Arc<dyn IdentityStore>,
         passwords: PasswordHashing,
         sessions: Arc<dyn RefreshSessionStore>,
         tokens: Arc<AccessTokenService>,
+        outbox: Arc<dyn MailOutbox>,
     ) -> Self {
         Self {
             identities,
             passwords,
             sessions,
             tokens,
+            outbox,
         }
+    }
+}
+
+/// Queues a message without failing the request that triggered it.
+///
+/// The response must not depend on whether a message was queued: that would
+/// reveal whether an account exists, and the user can always ask again.
+pub(crate) async fn enqueue_quietly(outbox: &dyn MailOutbox, kind: MailKind, user_id: Uuid) {
+    match outbox.enqueue(MailJob { kind, user_id }).await {
+        Ok(Enqueued::Queued) => {}
+        Ok(Enqueued::CoolingDown) => {
+            tracing::info!(kind = kind.as_str(), %user_id, "mail suppressed by cooldown");
+        }
+        Err(_) => tracing::warn!(kind = kind.as_str(), %user_id, "mail could not be queued"),
     }
 }
 
@@ -188,11 +209,20 @@ impl AuthService for DefaultAuthService {
         let account = NewStudentAccount::new(&signup.email, signup.display_name);
         match self.identities.create_local_student(account, hash).await? {
             SignupOutcome::Created(user_id) => {
-                // Email verification delivery is added by AUTH-13 (#39).
                 tracing::info!(%user_id, "student account created");
+                enqueue_quietly(self.outbox.as_ref(), MailKind::VerifyEmail, user_id).await;
             }
             SignupOutcome::EmailTaken => {
                 tracing::info!("signup for an already registered email accepted without changes");
+                // Tell the real owner instead of the caller; the response is unchanged.
+                if let Some(existing) = self.identities.find_local_login(&signup.email).await? {
+                    enqueue_quietly(
+                        self.outbox.as_ref(),
+                        MailKind::AccountExists,
+                        existing.account.id,
+                    )
+                    .await;
+                }
             }
         }
         Ok(())
@@ -312,9 +342,12 @@ pub(crate) mod tests {
     use super::*;
     use crate::{
         config::Settings,
-        features::auth::{
-            identity::{AccountStatus, PasswordHash, Role},
-            refresh_store::RotationOutcome,
+        features::{
+            auth::{
+                identity::{AccountStatus, PasswordHash, Role},
+                refresh_store::RotationOutcome,
+            },
+            mail::outbox::tests::FakeOutbox,
         },
     };
 
@@ -412,6 +445,47 @@ pub(crate) mod tests {
                 .find(|(account, _)| account.id == id)
                 .map(|(account, _)| account.clone()))
         }
+
+        async fn mark_email_verified(&self, id: Uuid) -> Result<bool, IdentityStoreError> {
+            if self.unavailable {
+                return Err(IdentityStoreError::Unavailable);
+            }
+            let mut accounts = self.accounts.lock().unwrap();
+            let Some((account, _)) = accounts.values_mut().find(|(account, _)| account.id == id)
+            else {
+                return Ok(false);
+            };
+            if account.status != AccountStatus::Unverified {
+                return Ok(false);
+            }
+            account.status = AccountStatus::Active;
+            account.email_verified = true;
+            Ok(true)
+        }
+
+        async fn replace_password(
+            &self,
+            id: Uuid,
+            password_hash: PasswordHash,
+        ) -> Result<bool, IdentityStoreError> {
+            if self.unavailable {
+                return Err(IdentityStoreError::Unavailable);
+            }
+            let mut accounts = self.accounts.lock().unwrap();
+            let Some((account, hash)) = accounts.values_mut().find(|(account, _)| account.id == id)
+            else {
+                return Ok(false);
+            };
+            if !account.can_sign_in() || hash.is_none() {
+                return Ok(false);
+            }
+            *hash = Some(password_hash);
+            if account.status == AccountStatus::Unverified {
+                account.status = AccountStatus::Active;
+                account.email_verified = true;
+            }
+            Ok(true)
+        }
     }
 
     /// In-memory refresh store recording calls.
@@ -478,22 +552,26 @@ pub(crate) mod tests {
     struct Fixture {
         identities: Arc<FakeIdentityStore>,
         sessions: Arc<FakeSessions>,
+        outbox: Arc<FakeOutbox>,
         service: DefaultAuthService,
     }
 
     fn fixture(identities: FakeIdentityStore, sessions: FakeSessions) -> Fixture {
         let identities = Arc::new(identities);
         let sessions = Arc::new(sessions);
+        let outbox = Arc::new(FakeOutbox::default());
         let tokens = Arc::new(AccessTokenService::new(&Settings::for_tests().jwt));
         let service = DefaultAuthService::new(
             identities.clone(),
             PasswordHashing::new(),
             sessions.clone(),
             tokens,
+            outbox.clone(),
         );
         Fixture {
             identities,
             sessions,
+            outbox,
             service,
         }
     }
@@ -529,8 +607,36 @@ pub(crate) mod tests {
 
         let accounts = f.identities.accounts.lock().unwrap();
         assert_eq!(accounts.len(), 1);
-        let (_, stored) = &accounts["ada@example.com"];
+        let (account, stored) = &accounts["ada@example.com"];
         assert!(stored.as_ref().unwrap().expose().starts_with("$argon2id$"));
+
+        // The new account is sent a verification link; the duplicate attempt
+        // notifies the existing owner instead of the caller.
+        let jobs = f.outbox.jobs.lock().unwrap();
+        assert_eq!(
+            *jobs,
+            vec![
+                MailJob {
+                    kind: MailKind::VerifyEmail,
+                    user_id: account.id
+                },
+                MailJob {
+                    kind: MailKind::AccountExists,
+                    user_id: account.id
+                },
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn signup_succeeds_when_mail_cannot_be_queued() {
+        let mut f = fixture(FakeIdentityStore::default(), FakeSessions::default());
+        f.service.outbox = Arc::new(FakeOutbox {
+            unavailable: true,
+            ..FakeOutbox::default()
+        });
+        assert_eq!(f.service.signup(signup("ada@example.com")).await, Ok(()));
+        assert_eq!(f.identities.accounts.lock().unwrap().len(), 1);
     }
 
     #[tokio::test]
@@ -917,6 +1023,7 @@ pub(crate) mod tests {
                 PasswordHashing::new(),
                 sessions.clone(),
                 Arc::new(AccessTokenService::new(&Settings::for_tests().jwt)),
+                Arc::new(FakeOutbox::default()),
             );
             (service, sessions)
         }

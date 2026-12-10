@@ -13,6 +13,8 @@ export MYSQL_PORT="${MYSQL_PORT:-13306}"
 export REDIS_PORT="${REDIS_PORT:-16379}"
 export OPENSEARCH_PORT="${OPENSEARCH_PORT:-29200}"
 export APP_PORT="${APP_PORT:-13000}"
+export MAILPIT_SMTP_PORT="${MAILPIT_SMTP_PORT:-11025}"
+export MAILPIT_UI_PORT="${MAILPIT_UI_PORT:-18025}"
 
 export DATABASE_URL="mysql://app:app@127.0.0.1:${MYSQL_PORT}/app"
 export DATABASE_ACQUIRE_TIMEOUT_MS="2000"
@@ -37,8 +39,10 @@ export RATE_LIMIT_AUTH_ACCOUNT_CAPACITY="30"
 
 TEST_TMP_DIR="$(mktemp -d)"
 API_LOG="${TEST_TMP_DIR}/backend-api.log"
+WORKER_LOG="${TEST_TMP_DIR}/mail-worker.log"
 RESPONSE_BODY="${TEST_TMP_DIR}/response.json"
 API_PID=""
+WORKER_PID=""
 
 cleanup() {
     local result=$?
@@ -52,6 +56,15 @@ cleanup() {
             echo "Backend API log:"
             sed -n '1,300p' "${API_LOG}"
         fi
+        if [[ -f "${WORKER_LOG}" ]]; then
+            echo "Mail worker log:"
+            sed -n '1,200p' "${WORKER_LOG}"
+        fi
+    fi
+
+    if [[ -n "${WORKER_PID}" ]] && kill -0 "${WORKER_PID}" 2>/dev/null; then
+        kill "${WORKER_PID}" 2>/dev/null || true
+        wait "${WORKER_PID}" 2>/dev/null || true
     fi
 
     if [[ -n "${API_PID}" ]] && kill -0 "${API_PID}" 2>/dev/null; then
@@ -159,7 +172,7 @@ docker compose up \
     --detach \
     --wait \
     --wait-timeout 240 \
-    mysql redis opensearch
+    mysql redis opensearch mailpit
 
 echo "Checking the complete SeaORM migration lifecycle."
 bash scripts/test-migrations.sh
@@ -224,6 +237,11 @@ echo "Starting the backend API."
 cargo build --locked -p backend-api
 ./target/debug/backend-api >"${API_LOG}" 2>&1 &
 API_PID=$!
+
+echo "Starting the mail worker against Mailpit."
+# Plain-text SMTP to the local sink is accepted only in development mode.
+APP_ENV=development SMTP_HOST=127.0.0.1 SMTP_PORT="${MAILPIT_SMTP_PORT}" SMTP_TLS=none MAIL_FROM='School <no-reply@school.test>' FRONTEND_BASE_URL=http://localhost:3040 ./target/debug/backend-api worker >"${WORKER_LOG}" 2>&1 &
+WORKER_PID=$!
 
 wait_for_status \
     "http://127.0.0.1:${APP_PORT}/health/live" \
@@ -331,6 +349,64 @@ expect_status "$(post_json /api/auth/logout-all '' \
     --header "Authorization: Bearer ${ACCESS_TOKEN}")" "204" "logout-all"
 expect_status "$(cookie_post /api/auth/refresh "${phone_cookie}")" "401" "another session after logout-all"
 expect_status "$(cookie_post /api/auth/refresh "${REFRESH_COOKIE}")" "401" "this session after logout-all"
+
+echo "Verifying email verification and password reset through the mail worker and Mailpit."
+# Prints the newest token for `path` (verify-email or reset-password) mailed to
+# `email`, waiting for the worker to deliver it. Prints nothing on timeout.
+mailed_token() {
+    local email=$1
+    local path=$2
+    local id token
+    for _ in $(seq 1 60); do
+        curl --silent --get --data-urlencode "query=to:${email}" --output "${TEST_TMP_DIR}/mailpit-search.json" "http://127.0.0.1:${MAILPIT_UI_PORT}/api/v1/search" || true
+        for id in $(grep -o '"ID":"[^"]*"' "${TEST_TMP_DIR}/mailpit-search.json" 2>/dev/null | cut -d'"' -f4); do
+            token="$(curl --silent "http://127.0.0.1:${MAILPIT_UI_PORT}/api/v1/message/${id}" | grep -o "${path}#token=[A-Za-z0-9_-]\{43\}" | head -n 1 | cut -d= -f2)"
+            if [[ -n "${token}" ]]; then
+                echo "${token}"
+                return 0
+            fi
+        done
+        sleep 1
+    done
+}
+
+# Counts messages to `email` whose subject contains `subject`.
+mail_count() {
+    curl --silent --get --data-urlencode "query=to:$1 subject:\"$2\"" "http://127.0.0.1:${MAILPIT_UI_PORT}/api/v1/search" | grep -o '"messages_count":[0-9]*' | cut -d: -f2
+}
+
+verify_token="$(mailed_token "${signup_email}" verify-email)"
+if [[ -z "${verify_token}" ]]; then
+    echo "The signup verification link was not delivered." >&2
+    exit 1
+fi
+if [[ "$(mail_count "${signup_email}" "already have a School account")" != "1" ]]; then
+    echo "The duplicate signup should notify the existing owner once." >&2
+    exit 1
+fi
+expect_status "$(post_json /api/auth/verify-email "{\"token\":\"${verify_token}\"}")" "204" "a verification link"
+expect_status "$(post_json /api/auth/verify-email "{\"token\":\"${verify_token}\"}")" "400" "a reused verification link"
+grep -q '"invalid_token"' "${RESPONSE_BODY}"
+sign_in
+grep -q '"email_verified":true' "${RESPONSE_BODY}"
+before_reset_cookie="${REFRESH_COOKIE}"
+
+expect_status "$(post_json /api/auth/forgot-password "{\"email\":\"${signup_email}\"}")" "202" "a reset request"
+cp "${RESPONSE_BODY}" "${TEST_TMP_DIR}/forgot-known.json"
+expect_status "$(post_json /api/auth/forgot-password "{\"email\":\"nobody-${signup_email}\"}")" "202" "a reset request for an unknown address"
+cmp --silent "${TEST_TMP_DIR}/forgot-known.json" "${RESPONSE_BODY}"
+reset_token="$(mailed_token "${signup_email}" reset-password)"
+if [[ -z "${reset_token}" ]]; then
+    echo "The password-reset link was not delivered." >&2
+    exit 1
+fi
+expect_status "$(post_json /api/auth/reset-password "{\"token\":\"${reset_token}\",\"password\":\"short\"}")" "422" "a reset to a weak password"
+expect_status "$(post_json /api/auth/reset-password "{\"token\":\"${reset_token}\",\"password\":\"a different integration password\"}")" "204" "a password reset"
+expect_status "$(post_json /api/auth/reset-password "{\"token\":\"${reset_token}\",\"password\":\"yet another long password\"}")" "400" "a reused reset link"
+expect_status "$(cookie_post /api/auth/refresh "${before_reset_cookie}")" "401" "a session from before the reset"
+expect_status "$(post_json /api/auth/login "${login_body}")" "401" "the old password after a reset"
+login_body="{\"email\":\"${signup_email}\",\"password\":\"a different integration password\"}"
+sign_in
 
 echo "Verifying the general per-IP limit returns 429 with Retry-After."
 rate_limited=0
