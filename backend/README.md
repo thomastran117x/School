@@ -339,7 +339,7 @@ Every protected route authorizes through a shared extractor in `crates/api/src/f
 | --- | --- | --- | --- | --- |
 | `AuthenticatedPrincipal` | valid access token | missing, malformed, expired, wrong key, issuer or audience | never | any signed-in user |
 | `AdminPrincipal` / `StudentPrincipal` | token, plus the token's role (exact match) | as above | role differs | role-gated reads |
-| `ActiveAccount` | token, plus the account re-read from MySQL | as above, or the account is missing, disabled, pending deletion or deleted | `require_role` fails against the **current** role | mutations and other sensitive operations |
+| `ActiveAccount` | token, plus the account re-read through `UserService::current_user` | as above, or the account is missing, disabled, pending deletion or deleted | `require_role` fails against the **current** role | mutations and other sensitive operations |
 
 A MySQL outage makes `ActiveAccount` return `503` `service_unavailable`.
 

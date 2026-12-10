@@ -34,9 +34,9 @@ use axum::{
 
 use super::{
     access_token::AuthenticatedPrincipal,
-    identity::{IdentityStore, Role, UserAccount},
+    identity::{Role, UserAccount},
 };
-use crate::error::AppError;
+use crate::{error::AppError, features::users::service::UserService};
 
 /// A global role a [`RequireRole`] guard demands.
 pub trait RoleRequirement: Send + Sync + 'static {
@@ -159,22 +159,18 @@ impl<S> FromRequestParts<S> for ActiveAccount
 where
     S: Send + Sync,
     AuthenticatedPrincipal: FromRequestParts<S, Rejection = AppError>,
-    Arc<dyn IdentityStore>: FromRef<S>,
+    Arc<dyn UserService>: FromRef<S>,
 {
     type Rejection = AppError;
 
     async fn from_request_parts(parts: &mut Parts, state: &S) -> Result<Self, Self::Rejection> {
         let principal = AuthenticatedPrincipal::from_request_parts(parts, state).await?;
-        let identities = Arc::<dyn IdentityStore>::from_ref(state);
-        let account = identities
-            .find_user(principal.user_id())
+        // The users feature owns the lookup and the account-lifecycle policy.
+        let users = Arc::<dyn UserService>::from_ref(state);
+        let account = users
+            .current_user(principal.user_id())
             .await
-            .map_err(|_| AppError::DependencyUnavailable)?
-            .filter(UserAccount::can_sign_in)
-            .ok_or_else(|| {
-                tracing::debug!("request rejected: account missing or closed");
-                AppError::Unauthorized
-            })?;
+            .inspect_err(|_| tracing::debug!("request rejected: account unavailable or closed"))?;
         Ok(Self { principal, account })
     }
 }
@@ -202,6 +198,7 @@ mod tests {
             identity::AccountStatus,
             service::tests::FakeIdentityStore,
         },
+        features::users::service::DefaultUserService,
         state::{AppState, test_support},
     };
 
@@ -251,7 +248,7 @@ mod tests {
         let disabled =
             identities.insert("x@example.com", AccountStatus::Disabled, Role::Admin, None);
         let mut state = test_support::default_state().await;
-        state.identities = Arc::new(identities);
+        state.users = Arc::new(DefaultUserService::new(Arc::new(identities)));
         Fixture {
             state,
             student,
@@ -469,10 +466,10 @@ mod tests {
     #[tokio::test]
     async fn identity_outage_is_503_for_active_account() {
         let mut f = fixture().await;
-        f.state.identities = Arc::new(FakeIdentityStore {
+        f.state.users = Arc::new(DefaultUserService::new(Arc::new(FakeIdentityStore {
             unavailable: true,
             ..FakeIdentityStore::default()
-        });
+        })));
         let student = token(&f.state, f.student, Role::Student);
         let (status, body) = call(&f.state, Method::GET, "/active", Some(&student), None).await;
         assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);

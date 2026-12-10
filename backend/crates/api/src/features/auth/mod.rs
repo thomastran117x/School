@@ -29,7 +29,7 @@ pub(crate) mod access_token;
 mod cookie;
 mod csrf;
 // Role guards have no production caller until course and admin routes land
-// (#14, #117, #123); `ActiveAccount` already guards `/api/users/me`.
+// (#14, #117, #123).
 #[allow(dead_code)]
 pub(crate) mod guard;
 mod handlers;
