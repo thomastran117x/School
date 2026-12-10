@@ -281,7 +281,8 @@ impl DefaultOidcService {
         match created {
             Ok(FederatedSignup::Created(user_id)) => {
                 tracing::info!(%user_id, provider = provider.slug(), "student account created from a provider identity");
-                self.session_for(user_id).await
+                // A new account starts at session version 0.
+                self.session_for(user_id, 0).await
             }
             Ok(FederatedSignup::EmailTaken | FederatedSignup::IdentityTaken) => {
                 // A concurrent first sign-in may have just linked this identity.
@@ -312,12 +313,20 @@ impl DefaultOidcService {
             tracing::info!(user_id = %account.id, "provider sign-in refused: account may not sign in");
             return CallbackOutcome::AccountUnavailable;
         }
-        self.session_for(account.id).await
+        self.session_for(account.id, account.session_version).await
     }
 
-    /// Issues a refresh session.
-    async fn session_for(&self, user_id: sea_orm::prelude::Uuid) -> CallbackOutcome {
-        match self.sessions.issue(&user_id.to_string()).await {
+    /// Issues a refresh session bound to the account's `session_version`.
+    async fn session_for(
+        &self,
+        user_id: sea_orm::prelude::Uuid,
+        session_version: u32,
+    ) -> CallbackOutcome {
+        match self
+            .sessions
+            .issue(&user_id.to_string(), session_version)
+            .await
+        {
             Ok(session) => {
                 tracing::info!(%user_id, "user signed in with a provider");
                 CallbackOutcome::SignedIn(session)
