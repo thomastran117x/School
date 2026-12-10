@@ -21,8 +21,12 @@ const DEFAULT_JWKS_TTL: Duration = Duration::from_secs(60 * 60);
 /// Bounds applied to a provider's `max-age`.
 const MIN_JWKS_TTL: Duration = Duration::from_secs(5 * 60);
 const MAX_JWKS_TTL: Duration = Duration::from_secs(24 * 60 * 60);
-/// Minimum time between two refetches triggered by an unknown key id.
+/// Minimum time between two fetches while keys are cached, whether the first one
+/// succeeded or failed.
 const REFETCH_INTERVAL: Duration = Duration::from_secs(60);
+/// Minimum time after a failed fetch when no keys are cached. Shorter, because
+/// nobody can sign in until a fetch succeeds.
+const EMPTY_RETRY_INTERVAL: Duration = Duration::from_secs(10);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 /// Why a provider call failed. Only this label is logged.
@@ -188,7 +192,8 @@ fn max_age(header: &str) -> Option<Duration> {
 struct KeySet {
     keys: HashMap<String, DecodingKey>,
     expires: Option<Instant>,
-    last_fetch: Option<Instant>,
+    /// No fetch may start before this time; `None` before the first one.
+    next_fetch: Option<Instant>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -196,7 +201,7 @@ struct KeySet {
 pub(crate) enum KeyLookupError {
     /// The key id is not published, even after a refetch.
     UnknownKey,
-    /// The key set could not be fetched and none is cached.
+    /// The key set could not be fetched, now or moments ago, and none is cached.
     Unavailable,
 }
 
@@ -205,6 +210,11 @@ pub(crate) enum KeyLookupError {
 /// Keys are cached for the provider's `max-age` (5 minutes to 24 hours). An
 /// unknown key id triggers at most one refetch per minute, which picks up key
 /// rotation without letting forged `kid` values hammer the provider.
+///
+/// Callers wait for each other while one fetches, so a provider outage must not make
+/// each of them time out in turn. A failed fetch is therefore not repeated for a
+/// minute (10 seconds with nothing cached): meanwhile expired keys stay usable, and
+/// without any the lookup fails at once.
 pub(crate) struct JwksCache {
     http: OidcHttp,
     url: Url,
@@ -220,7 +230,7 @@ impl JwksCache {
             state: Mutex::new(KeySet {
                 keys: HashMap::new(),
                 expires: None,
-                last_fetch: None,
+                next_fetch: None,
             }),
         }
     }
@@ -232,14 +242,14 @@ impl JwksCache {
         if fresh && let Some(key) = set.keys.get(kid) {
             return Ok(key.clone());
         }
-        let may_fetch = !fresh
-            || set
-                .last_fetch
-                .is_none_or(|last| last.elapsed() >= REFETCH_INTERVAL);
-        if may_fetch {
+        // Every cache lifetime exceeds the interval, so an expired set is refreshed
+        // without delay unless the last attempt failed.
+        if set.next_fetch.is_none_or(|next| Instant::now() >= next) {
+            let fetched = self.http.fetch_jwks(&self.url).await;
+            // Measured from the end of the attempt, which may have been a timeout.
             let now = Instant::now();
-            set.last_fetch = Some(now);
-            match self.http.fetch_jwks(&self.url).await {
+            set.next_fetch = Some(now + REFETCH_INTERVAL);
+            match fetched {
                 Ok((keys, ttl)) => {
                     set.keys = keys;
                     set.expires = Some(now + ttl);
@@ -250,10 +260,13 @@ impl JwksCache {
                         "could not fetch provider signing keys"
                     );
                     if set.keys.is_empty() {
-                        return Err(KeyLookupError::Unavailable);
+                        set.next_fetch = Some(now + EMPTY_RETRY_INTERVAL);
                     }
                 }
             }
+        }
+        if set.keys.is_empty() {
+            return Err(KeyLookupError::Unavailable);
         }
         set.keys.get(kid).cloned().ok_or(KeyLookupError::UnknownKey)
     }
@@ -261,7 +274,96 @@ impl JwksCache {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use std::sync::{
+        Arc,
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+    };
+
+    use axum::{Json, Router, http::StatusCode, response::IntoResponse, routing::get};
+
+    use super::{super::test_keys, *};
+
+    /// A key-set endpoint that can be taken down and counts its requests.
+    #[derive(Clone, Default)]
+    struct Endpoint {
+        down: Arc<AtomicBool>,
+        hits: Arc<AtomicUsize>,
+    }
+
+    impl Endpoint {
+        async fn cache(&self) -> JwksCache {
+            let endpoint = self.clone();
+            let app = Router::new().route(
+                "/jwks",
+                get(move || async move {
+                    endpoint.hits.fetch_add(1, Ordering::SeqCst);
+                    if endpoint.down.load(Ordering::SeqCst) {
+                        return StatusCode::SERVICE_UNAVAILABLE.into_response();
+                    }
+                    Json(serde_json::json!({"keys": [{
+                        "kty": "RSA", "use": "sig", "alg": "RS256", "kid": "primary",
+                        "n": test_keys::PRIMARY_MODULUS, "e": test_keys::EXPONENT,
+                    }]}))
+                    .into_response()
+                }),
+            );
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let address = listener.local_addr().unwrap();
+            tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+            let url = Url::parse(&format!("http://{address}/jwks")).unwrap();
+            JwksCache::new(OidcHttp::new(true), url)
+        }
+
+        fn hits(&self) -> usize {
+            self.hits.load(Ordering::SeqCst)
+        }
+    }
+
+    #[tokio::test]
+    async fn an_outage_after_expiry_is_probed_once_and_serves_cached_keys() {
+        let endpoint = Endpoint::default();
+        let cache = endpoint.cache().await;
+        assert!(cache.key("primary").await.is_ok());
+
+        // The set expires during an outage, long after the last fetch.
+        endpoint.down.store(true, Ordering::SeqCst);
+        {
+            let mut set = cache.state.lock().await;
+            set.expires = Some(Instant::now());
+            set.next_fetch = Some(Instant::now());
+        }
+        for _ in 0..3 {
+            assert!(cache.key("primary").await.is_ok());
+        }
+        assert_eq!(endpoint.hits(), 2, "one fetch, then one failed refresh");
+
+        // After the interval the refresh is tried again and succeeds.
+        endpoint.down.store(false, Ordering::SeqCst);
+        cache.state.lock().await.next_fetch = Some(Instant::now());
+        assert!(cache.key("primary").await.is_ok());
+        assert!(cache.key("primary").await.is_ok());
+        assert_eq!(endpoint.hits(), 3);
+    }
+
+    #[tokio::test]
+    async fn an_outage_with_nothing_cached_fails_fast_and_retries_soon() {
+        let endpoint = Endpoint::default();
+        endpoint.down.store(true, Ordering::SeqCst);
+        let cache = endpoint.cache().await;
+        for _ in 0..3 {
+            assert_eq!(
+                cache.key("primary").await.err(),
+                Some(KeyLookupError::Unavailable)
+            );
+        }
+        assert_eq!(endpoint.hits(), 1);
+        let next = cache.state.lock().await.next_fetch.unwrap();
+        assert!(next <= Instant::now() + EMPTY_RETRY_INTERVAL);
+
+        endpoint.down.store(false, Ordering::SeqCst);
+        cache.state.lock().await.next_fetch = Some(Instant::now());
+        assert!(cache.key("primary").await.is_ok());
+    }
 
     #[test]
     fn reads_max_age_from_cache_control() {
