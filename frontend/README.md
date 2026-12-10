@@ -45,6 +45,19 @@ The browser calls the Rust API directly, configured by `NEXT_PUBLIC_API_BASE_URL
 - The backend must allow this origin with credentials: `CORS_ALLOWED_ORIGINS=http://localhost:3040` and `CORS_ALLOW_CREDENTIALS=true`. The frontend and API must share a site (two `localhost` ports, or `app.` / `api.` subdomains). Safari does not treat `http://localhost` as secure, so with Safari run the API with `APP_ENV=development` and `AUTH_REFRESH_COOKIE_SECURE=false`.
 - Roles only choose the landing page (`/student`, `/admin`); the API authorizes every request.
 
+### Signup, recovery and provider sign-in
+
+| Route | Purpose |
+| --- | --- |
+| `/signup` | Create a student account. Every accepted request ends on the same "check your email" panel, whether or not the address was already registered (the API emails the owner instead). |
+| `/verify-email#token=…` | Opened from the verification email. The token is read from the URL **fragment**, removed from the address bar at once, and posted to the API; it is never put in a query string or storage. Expired links offer a new one. |
+| `/forgot-password` | Request a reset email (`?email=` prefills it). The confirmation never says whether an account exists. |
+| `/reset-password#token=…` | Choose a new password from the reset email; on success goes to `/login?reason=password-reset`. |
+| `/auth/callback?result=…` | Where the API sends the browser after Google or Microsoft. `signed_in` restores the session from the refresh cookie the API just set; `linked`, `already_linked`, `reauthenticated` and `wrong_account` continue to `/account`; every other result (`denied`, `expired`, `conflict`, `email_required`, `account_unavailable`, `unsupported_tenant`, `unavailable`, `failed`) is explained in plain language. |
+
+- **Provider buttons** ("Continue with Google", "Continue with Microsoft") are shown only for providers listed in `NEXT_PUBLIC_OAUTH_PROVIDERS` (comma-separated, inlined at build time), which must match the providers configured on the API. A click calls `POST /api/auth/oauth/{provider}/start` (with the CSRF header) and then navigates to the returned provider URL; codes, tokens and PKCE values never pass through JavaScript.
+- An email that already has an account is never merged with a provider identity: the callback explains how to sign in the usual way and link the provider from account settings.
+
 Code layout follows `design.md` §10: `src/components/ui/` (primitives), `src/lib/api/` (typed client and error translation), `src/lib/auth/` (session), and `src/features/auth/` (screens).
 
 ## Checks

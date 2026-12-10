@@ -22,6 +22,15 @@ export interface TokenResponse {
   user: SessionUser;
 }
 
+/** OpenID Connect providers, by the slug used in API routes. */
+export type OAuthProvider = "google" | "microsoft";
+
+/**
+ * What a provider sign-in is for: `signin`, `reauthenticate` (confirm identity
+ * before a sensitive action) or `link` (add the provider to the signed-in account).
+ */
+export type OAuthIntent = "signin" | "reauthenticate" | "link";
+
 /** Where each role lands after signing in. UI routing only; the API authorizes. */
 export function roleHome(role: Role): "/admin" | "/student" {
   return role === "ADMIN" ? "/admin" : "/student";

@@ -1,10 +1,11 @@
 import type { ReactNode } from "react";
 
-type Tone = "error" | "info";
+type Tone = "error" | "info" | "success";
 
 const tones: Record<Tone, string> = {
   error: "border-danger text-danger",
   info: "border-border text-foreground",
+  success: "border-success text-foreground",
 };
 
 /** Props for {@link Alert}. */

@@ -9,8 +9,12 @@ import { Button } from "@/components/ui/button";
 import { PasswordField } from "@/components/ui/password-field";
 import { TextField } from "@/components/ui/text-field";
 import { ApiError } from "@/lib/api/client";
+import { enabledProviders } from "@/lib/auth/providers";
 import { useSession } from "@/lib/auth/session";
 import { roleHome } from "@/lib/auth/types";
+
+import { EMAIL_PATTERN, FormErrorAlert, LINK_CLASS } from "./form-errors";
+import { ProviderButtons } from "./provider-buttons";
 
 interface FieldErrors {
   email?: string;
@@ -22,9 +26,6 @@ interface FormError {
   detail?: string;
   requestId?: string | null;
 }
-
-/** Light client-side check; the API is authoritative. */
-const EMAIL_PATTERN = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
 
 function validate(email: string, password: string): FieldErrors {
   const errors: FieldErrors = {};
@@ -74,6 +75,9 @@ function describe(error: unknown): FormError {
 function notice(reason: string | null): string | null {
   if (reason === "expired") return "Your session has expired. Sign in again to continue.";
   if (reason === "signed-out") return "You have signed out.";
+  if (reason === "password-reset")
+    return "Your password has been reset. Sign in with your new password.";
+  if (reason === "account-deleted") return "Your account has been deleted.";
   return null;
 }
 
@@ -140,20 +144,12 @@ export function LoginForm() {
   }
 
   const reason = notice(searchParams.get("reason"));
+  const providers = enabledProviders();
 
   return (
     <form noValidate onSubmit={onSubmit} className="flex flex-col gap-5">
       {reason && !formError ? <Alert title={reason} /> : null}
-      {formError ? (
-        <Alert tone="error" title={formError.title}>
-          {formError.detail ? <p>{formError.detail}</p> : null}
-          {formError.requestId ? (
-            <p className="mt-1 text-foreground-muted">
-              Reference: <span className="tabular-nums">{formError.requestId}</span>
-            </p>
-          ) : null}
-        </Alert>
-      ) : null}
+      {formError ? <FormErrorAlert error={formError} /> : null}
 
       <TextField
         ref={emailInput}
@@ -188,19 +184,20 @@ export function LoginForm() {
         </p>
       </div>
 
+      {providers.length > 0 ? (
+        <div className="flex flex-col gap-3">
+          <p className="text-center text-sm text-foreground-muted">or</p>
+          <ProviderButtons providers={providers} />
+        </div>
+      ) : null}
+
       <div className="flex flex-col gap-2 text-sm">
-        <Link
-          href="/forgot-password"
-          className="w-fit text-primary underline underline-offset-2 hover:text-primary-hover focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-focus"
-        >
+        <Link href="/forgot-password" className={`w-fit ${LINK_CLASS}`}>
           Forgot your password?
         </Link>
         <p className="text-foreground-muted">
           New here?{" "}
-          <Link
-            href="/signup"
-            className="text-primary underline underline-offset-2 hover:text-primary-hover focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-focus"
-          >
+          <Link href="/signup" className={LINK_CLASS}>
             Create an account
           </Link>
         </p>
