@@ -32,6 +32,21 @@ where
     }
 }
 
+/// Authenticates `headers` the way the extractor does, for handlers that need a
+/// principal only in some cases.
+///
+/// # Errors
+///
+/// [`AppError::Unauthorized`] for a missing, malformed or invalid token.
+pub(crate) fn principal_from_headers(
+    headers: &HeaderMap,
+    service: &AccessTokenService,
+) -> Result<AuthenticatedPrincipal, AppError> {
+    bearer_token(headers)
+        .and_then(|token| service.verify(token))
+        .map_err(reject)
+}
+
 /// Returns the token from exactly one `Authorization: Bearer <token>` header.
 fn bearer_token(headers: &HeaderMap) -> Result<&str, AccessTokenError> {
     let mut values = headers.get_all(AUTHORIZATION).iter();

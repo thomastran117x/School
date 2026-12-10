@@ -6,18 +6,18 @@
 use axum::{
     Json,
     extract::State,
-    http::{HeaderValue, header},
+    http::{HeaderValue, StatusCode, header},
     response::{IntoResponse, Response},
 };
 
 use super::{
-    models::{CurrentUser, UpdateProfileRequest},
+    models::{CurrentUser, DeleteAccountRequest, UpdateProfileRequest},
     service::ProfileUpdate,
 };
 use crate::{
     error::AppError,
     extract::ValidatedJson,
-    features::auth::{access_token::AuthenticatedPrincipal, guard::ActiveAccount},
+    features::auth::{access_token::AuthenticatedPrincipal, cookie, guard::ActiveAccount},
     state::AppState,
 };
 
@@ -52,6 +52,29 @@ pub(super) async fn update_me(
         .update_profile(caller.account().id, update)
         .await?;
     Ok(profile_response(account))
+}
+
+/// `DELETE /api/users/me`: deletes the caller's own account.
+///
+/// Requires a bearer token, `{"acknowledged": true}` and a reauthentication
+/// within the last five minutes. Returns `204` and clears the refresh cookie;
+/// `403 reauthentication_required` without a fresh reauthentication; `401` for
+/// an unknown account; `503` when Redis or MySQL is down before anything
+/// changed. A retry after a successful deletion also returns `204`.
+pub(super) async fn delete_me(
+    State(state): State<AppState>,
+    principal: AuthenticatedPrincipal,
+    ValidatedJson(_request): ValidatedJson<DeleteAccountRequest>,
+) -> Result<Response, AppError> {
+    state.users.delete_account(principal.user_id()).await?;
+    let mut response = StatusCode::NO_CONTENT.into_response();
+    let headers = response.headers_mut();
+    headers.insert(
+        header::SET_COOKIE,
+        cookie::clear_refresh(state.config.auth.refresh_cookie_secure),
+    );
+    headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    Ok(response)
 }
 
 /// Shapes a profile response; profiles are never cached.
@@ -95,6 +118,7 @@ mod tests {
         outcome: Result<UserAccount, UserError>,
         requested: Mutex<Vec<Uuid>>,
         updates: Mutex<Vec<(Uuid, ProfileUpdate)>>,
+        deletions: Mutex<Vec<Uuid>>,
     }
 
     impl StubUsers {
@@ -103,6 +127,7 @@ mod tests {
                 outcome,
                 requested: Mutex::new(Vec::new()),
                 updates: Mutex::new(Vec::new()),
+                deletions: Mutex::new(Vec::new()),
             })
         }
     }
@@ -126,6 +151,11 @@ mod tests {
                 }
                 account
             })
+        }
+
+        async fn delete_account(&self, user_id: Uuid) -> Result<(), UserError> {
+            self.deletions.lock().unwrap().push(user_id);
+            self.outcome.clone().map(|_| ())
         }
     }
 
@@ -341,5 +371,84 @@ mod tests {
         )
         .await;
         assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+    }
+
+    async fn delete_me_request(
+        users: Arc<StubUsers>,
+        authorization: Option<String>,
+        body: &str,
+    ) -> Response {
+        let mut state = test_support::default_state().await;
+        state.users = users;
+        let mut builder = Request::builder()
+            .method("DELETE")
+            .uri("/api/users/me")
+            .header(header::CONTENT_TYPE, "application/json");
+        if let Some(value) = authorization {
+            builder = builder.header(header::AUTHORIZATION, value);
+        }
+        app::router(state)
+            .oneshot(builder.body(Body::from(body.to_owned())).unwrap())
+            .await
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn delete_removes_only_the_token_subject_and_clears_the_cookie() {
+        let account = account(AccountStatus::Active, Role::Student);
+        let id = account.id;
+        let users = StubUsers::returning(Ok(account));
+        let response = delete_me_request(
+            users.clone(),
+            bearer(id, Role::Student).await,
+            r#"{"acknowledged":true}"#,
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::NO_CONTENT);
+        let cookie = response.headers()[header::SET_COOKIE].to_str().unwrap();
+        assert!(cookie.starts_with("school_refresh=;") && cookie.contains("Max-Age=0"));
+        assert_eq!(*users.deletions.lock().unwrap(), [id]);
+    }
+
+    #[tokio::test]
+    async fn delete_needs_an_acknowledgement_and_nothing_else() {
+        let account = account(AccountStatus::Active, Role::Student);
+        let id = account.id;
+        for body in [
+            r#"{"acknowledged":false}"#,
+            r#"{}"#,
+            r#"{"acknowledged":true,"user_id":"00000000-0000-0000-0000-000000000000"}"#,
+        ] {
+            let users = StubUsers::returning(Ok(account.clone()));
+            let response =
+                delete_me_request(users.clone(), bearer(id, Role::Student).await, body).await;
+            assert_eq!(
+                response.status(),
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "{body}"
+            );
+            assert!(users.deletions.lock().unwrap().is_empty());
+        }
+    }
+
+    #[tokio::test]
+    async fn delete_reports_missing_reauthentication_and_auth_failures() {
+        let id = Uuid::now_v7();
+        let response = delete_me_request(
+            StubUsers::returning(Err(UserError::ReauthenticationRequired)),
+            bearer(id, Role::Student).await,
+            r#"{"acknowledged":true}"#,
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::FORBIDDEN);
+        assert_eq!(
+            json(response).await["error"]["code"],
+            "reauthentication_required"
+        );
+
+        let users = StubUsers::returning(Ok(account(AccountStatus::Active, Role::Student)));
+        let response = delete_me_request(users.clone(), None, r#"{"acknowledged":true}"#).await;
+        assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+        assert!(users.deletions.lock().unwrap().is_empty());
     }
 }

@@ -1,6 +1,10 @@
 //! Starting a provider sign-in and completing its callback.
 
-use std::{collections::HashMap, sync::Arc};
+use std::{
+    collections::HashMap,
+    sync::Arc,
+    time::{SystemTime, UNIX_EPOCH},
+};
 
 use async_trait::async_trait;
 use subtle::ConstantTimeEq;
@@ -21,9 +25,13 @@ use crate::{
             NewStudentAccount, UserAccount,
         },
         refresh_store::{IssuedSession, RefreshSessionStore},
+        step_up::{STEP_UP_TTL, StepUpStore},
         token::{generate_token, hash_token},
     },
 };
+
+/// Clock-skew allowance when checking a reauthentication's `auth_time`.
+const AUTH_TIME_SKEW_SECONDS: u64 = 60;
 
 /// A started sign-in.
 pub(crate) struct StartedSignIn {
@@ -38,6 +46,8 @@ pub(crate) struct StartedSignIn {
 pub(crate) enum StartError {
     /// The provider is unknown or not configured.
     NotConfigured,
+    /// The intent acts on an account but no signed-in user was given.
+    SessionRequired,
     /// Redis could not store the transaction.
     Unavailable,
 }
@@ -75,6 +85,11 @@ pub(crate) enum CallbackOutcome {
     AccountUnavailable,
     /// The user's organization does not allow this application.
     UnsupportedTenant,
+    /// A reauthentication succeeded; the next sensitive operation is allowed.
+    Reauthenticated,
+    /// A reauthentication was completed with an identity that is not linked to
+    /// the signed-in account.
+    WrongAccount,
     /// A datastore was unavailable; try again.
     Unavailable,
 }
@@ -91,6 +106,8 @@ impl CallbackOutcome {
             Self::EmailRequired => "email_required",
             Self::AccountUnavailable => "account_unavailable",
             Self::UnsupportedTenant => "unsupported_tenant",
+            Self::Reauthenticated => "reauthenticated",
+            Self::WrongAccount => "wrong_account",
             Self::Unavailable => "unavailable",
         }
     }
@@ -109,8 +126,14 @@ pub(crate) trait OidcService: Send + Sync {
     fn is_enabled(&self, provider: Provider) -> bool;
 
     /// Starts a sign-in: stores a transaction and returns the authorization URL
-    /// and the binding cookie value.
-    async fn start(&self, provider: Provider, intent: Intent) -> Result<StartedSignIn, StartError>;
+    /// and the binding cookie value. Intents that act on an account need the
+    /// signed-in `user_id`.
+    async fn start(
+        &self,
+        provider: Provider,
+        intent: Intent,
+        user_id: Option<sea_orm::prelude::Uuid>,
+    ) -> Result<StartedSignIn, StartError>;
 
     /// Completes a callback. `binding` is the browser's binding cookie.
     async fn callback(
@@ -134,6 +157,7 @@ pub(crate) struct DefaultOidcService {
     transactions: Arc<dyn TransactionStore>,
     identities: Arc<dyn IdentityStore>,
     sessions: Arc<dyn RefreshSessionStore>,
+    step_ups: Arc<dyn StepUpStore>,
 }
 
 impl DefaultOidcService {
@@ -144,6 +168,7 @@ impl DefaultOidcService {
         transactions: Arc<dyn TransactionStore>,
         identities: Arc<dyn IdentityStore>,
         sessions: Arc<dyn RefreshSessionStore>,
+        step_ups: Arc<dyn StepUpStore>,
     ) -> Self {
         let mut providers = HashMap::new();
         for (provider, configured) in [
@@ -169,6 +194,51 @@ impl DefaultOidcService {
             transactions,
             identities,
             sessions,
+            step_ups,
+        }
+    }
+
+    /// Records a step-up when `identity` is linked to the signed-in `user_id`
+    /// and the provider authenticated the user just now.
+    async fn reauthenticate(
+        &self,
+        provider: Provider,
+        identity: VerifiedIdentity,
+        user_id: Option<sea_orm::prelude::Uuid>,
+    ) -> CallbackOutcome {
+        let Some(user_id) = user_id else {
+            return reject("missing_user");
+        };
+        let account = match self
+            .identities
+            .find_by_external_identity(provider.identity_provider(), &identity.subject)
+            .await
+        {
+            Ok(account) => account,
+            Err(error) => return error.into(),
+        };
+        let Some(account) = account.filter(|account| account.id == user_id) else {
+            tracing::info!(%user_id, provider = provider.slug(), "reauthentication with an identity not linked to the account");
+            return CallbackOutcome::WrongAccount;
+        };
+        if !account.can_sign_in() {
+            return CallbackOutcome::AccountUnavailable;
+        }
+        if let Some(auth_time) = identity.auth_time {
+            let now = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map_or(0, |elapsed| elapsed.as_secs());
+            let oldest = now.saturating_sub(STEP_UP_TTL.as_secs() + AUTH_TIME_SKEW_SECONDS);
+            if u64::try_from(auth_time).unwrap_or(0) < oldest {
+                return reject("stale_authentication");
+            }
+        }
+        match self.step_ups.grant(user_id).await {
+            Ok(()) => {
+                tracing::info!(%user_id, provider = provider.slug(), "reauthenticated with a provider");
+                CallbackOutcome::Reauthenticated
+            }
+            Err(_) => CallbackOutcome::Unavailable,
         }
     }
 
@@ -388,11 +458,21 @@ impl OidcService for DefaultOidcService {
         self.providers.contains_key(&provider)
     }
 
-    async fn start(&self, provider: Provider, intent: Intent) -> Result<StartedSignIn, StartError> {
+    async fn start(
+        &self,
+        provider: Provider,
+        intent: Intent,
+        user_id: Option<sea_orm::prelude::Uuid>,
+    ) -> Result<StartedSignIn, StartError> {
         let runtime = self
             .providers
             .get(&provider)
             .ok_or(StartError::NotConfigured)?;
+        let user_id = if intent.requires_session() {
+            Some(user_id.ok_or(StartError::SessionRequired)?)
+        } else {
+            None
+        };
         let state = generate_token();
         let verifier = generate_token();
         let nonce = generate_token();
@@ -403,7 +483,7 @@ impl OidcService for DefaultOidcService {
             pkce_verifier: verifier.clone(),
             nonce: nonce.clone(),
             binding_hash: hash_token(&binding),
-            user_id: None,
+            user_id,
         };
         self.transactions
             .save(&state, &transaction)
@@ -414,6 +494,7 @@ impl OidcService for DefaultOidcService {
                 &state,
                 &pkce_challenge(&verifier),
                 &nonce,
+                intent.requires_session(),
             ),
             binding,
         })
@@ -431,6 +512,10 @@ impl OidcService for DefaultOidcService {
         };
         match transaction.intent {
             Intent::SignIn => self.sign_in(provider, identity).await,
+            Intent::Reauthenticate => {
+                self.reauthenticate(provider, identity, transaction.user_id)
+                    .await
+            }
         }
     }
 }

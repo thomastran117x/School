@@ -24,6 +24,17 @@ pub(crate) enum Intent {
     /// Sign in, creating a student account for a new identity.
     #[serde(rename = "signin")]
     SignIn,
+    /// Prove again, at the provider, that the signed-in user controls an
+    /// identity linked to their account (step-up for sensitive operations).
+    #[serde(rename = "reauthenticate")]
+    Reauthenticate,
+}
+
+impl Intent {
+    /// Whether the intent acts on an already signed-in account.
+    pub(crate) const fn requires_session(self) -> bool {
+        !matches!(self, Self::SignIn)
+    }
 }
 
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]

@@ -345,8 +345,8 @@ pub(crate) mod tests {
         features::{
             auth::{
                 identity::{
-                    AccountStatus, FederatedIdentity, FederatedSignup, IdentityProvider,
-                    PasswordHash, Role,
+                    AccountStatus, DELETED_DISPLAY_NAME, DeletionOutcome, FederatedIdentity,
+                    FederatedSignup, IdentityProvider, PasswordHash, Role,
                 },
                 refresh_store::RotationOutcome,
             },
@@ -534,6 +534,35 @@ pub(crate) mod tests {
             };
             account.display_name = display_name;
             Ok(Some(account.clone()))
+        }
+
+        async fn delete_account(&self, id: Uuid) -> Result<DeletionOutcome, IdentityStoreError> {
+            if self.unavailable {
+                return Err(IdentityStoreError::Unavailable);
+            }
+            let mut accounts = self.accounts.lock().unwrap();
+            let Some(key) = accounts
+                .iter()
+                .find(|(_, (account, _))| account.id == id)
+                .map(|(key, _)| key.clone())
+            else {
+                return Ok(DeletionOutcome::NotFound);
+            };
+            let (mut account, _) = accounts.remove(&key).unwrap();
+            if account.status == AccountStatus::Deleted {
+                accounts.insert(key, (account, None));
+                return Ok(DeletionOutcome::AlreadyDeleted);
+            }
+            account.status = AccountStatus::Deleted;
+            account.email = None;
+            account.display_name = DELETED_DISPLAY_NAME.to_owned();
+            // Tombstones no longer own an address; keep them under their id.
+            accounts.insert(format!("deleted:{id}"), (account, None));
+            self.identities
+                .lock()
+                .unwrap()
+                .retain(|_, user| *user != id);
+            Ok(DeletionOutcome::Deleted)
         }
 
         async fn mark_email_verified(&self, id: Uuid) -> Result<bool, IdentityStoreError> {

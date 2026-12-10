@@ -29,7 +29,9 @@ pub(crate) use models::{
     AccountStatus, IdentityProvider, NewExternalIdentity, NewLocalCredential, NewStudentAccount,
     PasswordHash, Role,
 };
+#[cfg(test)]
+pub(crate) use store::DELETED_DISPLAY_NAME;
 pub(crate) use store::{
-    FederatedIdentity, FederatedSignup, IdentityStore, IdentityStoreError, LocalLogin,
-    MySqlIdentityStore, SignupOutcome, UserAccount,
+    DeletionOutcome, FederatedIdentity, FederatedSignup, IdentityStore, IdentityStoreError,
+    LocalLogin, MySqlIdentityStore, SignupOutcome, UserAccount,
 };

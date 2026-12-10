@@ -6,6 +6,28 @@ use validator::Validate;
 
 use crate::{extract::rules, features::auth::identity::UserAccount};
 
+/// Body of `DELETE /api/users/me`.
+///
+/// `acknowledged` must be `true`: the client confirms the user read the
+/// consequences. It is not proof of identity; that is the step-up marker.
+#[derive(Deserialize, Validate)]
+#[serde(deny_unknown_fields)]
+pub struct DeleteAccountRequest {
+    /// Must be `true`.
+    #[validate(custom(function = "must_be_true"))]
+    pub acknowledged: bool,
+}
+
+/// Rejects an unchecked acknowledgement.
+fn must_be_true(value: &bool) -> Result<(), validator::ValidationError> {
+    if *value {
+        Ok(())
+    } else {
+        Err(validator::ValidationError::new("acknowledgement_required")
+            .with_message("the consequences of deletion must be acknowledged".into()))
+    }
+}
+
 /// Body of `PATCH /api/users/me`.
 ///
 /// The allow-list of editable fields. Unknown fields, including `role`, `email`,

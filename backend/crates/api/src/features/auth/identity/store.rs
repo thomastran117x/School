@@ -35,6 +35,20 @@ pub enum SignupOutcome {
     EmailTaken,
 }
 
+/// Result of deleting an account.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DeletionOutcome {
+    /// The account was turned into an anonymized tombstone just now.
+    Deleted,
+    /// The account was already deleted; nothing changed.
+    AlreadyDeleted,
+    /// No account has this id.
+    NotFound,
+}
+
+/// Display name given to every deleted account.
+pub const DELETED_DISPLAY_NAME: &str = "Deleted user";
+
 /// Result of creating a student from a federated identity.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum FederatedSignup {
@@ -187,6 +201,14 @@ pub trait IdentityStore: Send + Sync {
         display_name: String,
     ) -> Result<Option<UserAccount>, IdentityStoreError>;
 
+    /// Turns the account into an anonymized tombstone in one transaction.
+    ///
+    /// The row stays so owned courses and memberships keep a valid reference;
+    /// its email columns are cleared (freeing the address), its display name is
+    /// replaced, and its password credential and provider identities are deleted.
+    /// Repeating the call reports [`DeletionOutcome::AlreadyDeleted`].
+    async fn delete_account(&self, id: Uuid) -> Result<DeletionOutcome, IdentityStoreError>;
+
     /// Moves an `UNVERIFIED` account to `ACTIVE` and records the verification time.
     ///
     /// Returns whether the account changed; an account in any other state is left
@@ -324,6 +346,13 @@ impl IdentityStore for MySqlIdentityStore {
             .map_err(|error| unavailable("update_display_name", &error))
     }
 
+    async fn delete_account(&self, id: Uuid) -> Result<DeletionOutcome, IdentityStoreError> {
+        self.database
+            .run(move |db| Box::pin(delete_account(db, id)))
+            .await
+            .map_err(|error| unavailable("delete_account", &error))
+    }
+
     async fn mark_email_verified(&self, id: Uuid) -> Result<bool, IdentityStoreError> {
         self.database
             .run(move |db| {
@@ -347,6 +376,60 @@ impl IdentityStore for MySqlIdentityStore {
             .await
             .map_err(|error| unavailable("replace_password", &error))
     }
+}
+
+/// Tombstones an account in one transaction, locking its row first.
+///
+/// # Errors
+///
+/// Returns the `DbErr` of any failed statement; the transaction then rolls back
+/// on drop and nothing changes.
+pub(crate) async fn delete_account<C>(db: &C, id: Uuid) -> Result<DeletionOutcome, DbErr>
+where
+    C: TransactionTrait,
+{
+    let txn = db.begin().await?;
+    let Some(account) = user::Entity::find_by_id(id)
+        .lock_exclusive()
+        .one(&txn)
+        .await?
+    else {
+        txn.rollback().await?;
+        return Ok(DeletionOutcome::NotFound);
+    };
+    if account.account_status == AccountStatus::Deleted {
+        txn.rollback().await?;
+        return Ok(DeletionOutcome::AlreadyDeleted);
+    }
+    user::Entity::update_many()
+        .col_expr(
+            user::Column::AccountStatus,
+            Expr::value(AccountStatus::Deleted.into_value()),
+        )
+        .col_expr(user::Column::Email, Expr::value(Option::<String>::None))
+        .col_expr(
+            user::Column::NormalizedEmail,
+            Expr::value(Option::<String>::None),
+        )
+        .col_expr(user::Column::DisplayName, Expr::value(DELETED_DISPLAY_NAME))
+        .col_expr(
+            user::Column::DeletionRequestedAt,
+            Expr::cust("COALESCE(`deletion_requested_at`, CURRENT_TIMESTAMP(6))"),
+        )
+        .col_expr(user::Column::DeletedAt, Expr::cust("CURRENT_TIMESTAMP(6)"))
+        .filter(user::Column::Id.eq(id))
+        .exec(&txn)
+        .await?;
+    local_credential::Entity::delete_many()
+        .filter(local_credential::Column::UserId.eq(id))
+        .exec(&txn)
+        .await?;
+    external_identity::Entity::delete_many()
+        .filter(external_identity::Column::UserId.eq(id))
+        .exec(&txn)
+        .await?;
+    txn.commit().await?;
+    Ok(DeletionOutcome::Deleted)
 }
 
 /// Inserts a federated student and its identity link in one transaction.
@@ -1046,6 +1129,110 @@ mod tests {
                 .unwrap()
                 .unwrap();
             assert_eq!(row.display_name, "Ada L.", "a closed account is not edited");
+        }
+
+        #[tokio::test]
+        #[ignore = "requires the integration-test MySQL instance (DATABASE_URL)"]
+        async fn deletion_tombstones_the_account_and_keeps_its_course_history() {
+            use crate::features::courses::{NewCourse, store::create_course};
+
+            let client = client().await;
+            let store = MySqlIdentityStore::new(client.clone());
+            let email = unique_email();
+            let SignupOutcome::Created(id) = store
+                .create_local_student(NewStudentAccount::new(&email, "Ada".to_owned()), hash())
+                .await
+                .unwrap()
+            else {
+                panic!("expected a new account");
+            };
+            let subject = format!("sub-{}", Uuid::now_v7().simple());
+            client
+                .run(move |db| {
+                    Box::pin(async move {
+                        let link =
+                            NewExternalIdentity::new(id, IdentityProvider::Google, subject, None)
+                                .unwrap();
+                        external_identity::Entity::insert(link.into_active_model())
+                            .exec_without_returning(db)
+                            .await
+                    })
+                })
+                .await
+                .unwrap();
+            let course = client
+                .run(move |db| {
+                    Box::pin(async move {
+                        let new = NewCourse::new(id, "History", None, None, String::new())
+                            .expect("valid course");
+                        Ok(create_course(db, new).await?.expect("course created"))
+                    })
+                })
+                .await
+                .unwrap();
+
+            assert_eq!(
+                store.delete_account(id).await.unwrap(),
+                DeletionOutcome::Deleted
+            );
+            let row = client
+                .run(move |db| Box::pin(user::Entity::find_by_id(id).one(db)))
+                .await
+                .unwrap()
+                .expect("the tombstone row stays");
+            assert_eq!(row.account_status, AccountStatus::Deleted);
+            assert_eq!(row.email, None);
+            assert_eq!(row.normalized_email, None);
+            assert_eq!(row.display_name, DELETED_DISPLAY_NAME);
+            assert!(row.deleted_at.is_some() && row.deletion_requested_at.is_some());
+            let (credentials, links, owned) = client
+                .run(move |db| {
+                    Box::pin(async move {
+                        let credentials = local_credential::Entity::find_by_id(id).one(db).await?;
+                        let links = external_identity::Entity::find()
+                            .filter(external_identity::Column::UserId.eq(id))
+                            .all(db)
+                            .await?;
+                        let owned = crate::features::courses::entities::course::Entity::find_by_id(
+                            course.id,
+                        )
+                        .one(db)
+                        .await?;
+                        Ok((credentials, links, owned))
+                    })
+                })
+                .await
+                .unwrap();
+            assert!(credentials.is_none(), "the password credential is deleted");
+            assert!(links.is_empty(), "provider identities are deleted");
+            assert_eq!(
+                owned.expect("the course is kept").owner_user_id,
+                id,
+                "it still points at the tombstone"
+            );
+
+            assert_eq!(
+                store.delete_account(id).await.unwrap(),
+                DeletionOutcome::AlreadyDeleted
+            );
+            assert!(store.find_local_login(&email).await.unwrap().is_none());
+            assert!(
+                matches!(
+                    store
+                        .create_local_student(
+                            NewStudentAccount::new(&email, "New".to_owned()),
+                            hash()
+                        )
+                        .await
+                        .unwrap(),
+                    SignupOutcome::Created(_)
+                ),
+                "the address is free again"
+            );
+            assert_eq!(
+                store.delete_account(Uuid::now_v7()).await.unwrap(),
+                DeletionOutcome::NotFound
+            );
         }
     }
 }

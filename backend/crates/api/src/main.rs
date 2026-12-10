@@ -33,6 +33,7 @@ use features::{
         recovery::DefaultRecoveryService,
         refresh_store::RedisRefreshSessionStore,
         service::DefaultAuthService,
+        step_up::{DefaultStepUpService, RedisStepUpStore},
     },
     courses::cache::CourseCache,
     health::DatastoreHealthService,
@@ -153,15 +154,22 @@ async fn serve(settings: config::Settings) -> anyhow::Result<()> {
             settings.email_tokens,
         )),
         outbox,
-        passwords,
+        passwords.clone(),
         refresh_sessions.clone(),
     ));
+    let step_ups = Arc::new(RedisStepUpStore::new(redis.clone()));
     let oidc = Arc::new(DefaultOidcService::new(
         &settings.oauth,
         OidcHttp::new(settings.environment == config::Environment::Development),
         Arc::new(RedisTransactionStore::new(redis.clone())),
         identities.clone(),
         refresh_sessions.clone(),
+        step_ups.clone(),
+    ));
+    let step_up = Arc::new(DefaultStepUpService::new(
+        identities.clone(),
+        passwords,
+        step_ups.clone(),
     ));
     for (provider, configured) in [
         ("google", settings.oauth.google.is_some()),
@@ -171,7 +179,11 @@ async fn serve(settings: config::Settings) -> anyhow::Result<()> {
             tracing::info!(provider, "OpenID Connect provider enabled");
         }
     }
-    let users = Arc::new(DefaultUserService::new(identities));
+    let users = Arc::new(DefaultUserService::new(
+        identities,
+        step_ups,
+        refresh_sessions.clone(),
+    ));
     let course_cache = Arc::new(CourseCache::new(
         redis.clone(),
         settings.course_cache.clone(),
@@ -202,6 +214,7 @@ async fn serve(settings: config::Settings) -> anyhow::Result<()> {
         auth,
         recovery,
         oidc,
+        step_up,
         users,
         course_cache,
         metrics: metrics.clone(),

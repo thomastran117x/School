@@ -227,6 +227,11 @@ cargo test --locked -p backend-api --bin backend-api \
     features::auth::email_token::tests::integration:: \
     -- --ignored
 
+echo "Checking single-use step-up markers."
+cargo test --locked -p backend-api --bin backend-api \
+    features::auth::step_up::tests::integration:: \
+    -- --ignored
+
 echo "Checking the mail outbox consumer group (delivery, retry claims, dead letters)."
 # These tests share the real outbox stream, so they run one at a time.
 cargo test --locked -p backend-api --bin backend-api \
@@ -406,6 +411,35 @@ expect_status "$(post_json /api/auth/reset-password "{\"token\":\"${reset_token}
 expect_status "$(cookie_post /api/auth/refresh "${before_reset_cookie}")" "401" "a session from before the reset"
 expect_status "$(post_json /api/auth/login "${login_body}")" "401" "the old password after a reset"
 login_body="{\"email\":\"${signup_email}\",\"password\":\"a different integration password\"}"
+sign_in
+
+echo "Verifying step-up reauthentication and account deletion."
+# DELETEs /api/users/me with a JSON body and the current access token.
+delete_me() {
+    curl --silent --show-error --output "${RESPONSE_BODY}" --write-out '%{http_code}' --request DELETE --header 'Content-Type: application/json' --header "Authorization: Bearer ${ACCESS_TOKEN}" --data "$1" "http://127.0.0.1:${APP_PORT}/api/users/me" || true
+}
+reauthenticate() {
+    post_json /api/auth/reauthenticate "{\"password\":\"$1\"}" --header "Authorization: Bearer ${ACCESS_TOKEN}"
+}
+survivor_login_body="${login_body}"
+delete_email="leaver-$(date +%s%N)@example.com"
+expect_status "$(post_json /api/auth/signup "{\"email\":\"${delete_email}\",\"password\":\"leaving password here\",\"display_name\":\"Leaver\"}")" "202" "a signup to delete"
+login_body="{\"email\":\"${delete_email}\",\"password\":\"leaving password here\"}"
+sign_in
+deleted_cookie="${REFRESH_COOKIE}"
+expect_status "$(delete_me '{"acknowledged":true}')" "403" "a deletion without reauthentication"
+grep -q '"reauthentication_required"' "${RESPONSE_BODY}"
+expect_status "$(reauthenticate 'not the password')" "401" "a wrong reauthentication password"
+expect_status "$(reauthenticate 'leaving password here')" "204" "a reauthentication"
+expect_status "$(delete_me '{"acknowledged":false}')" "422" "a deletion without acknowledgement"
+expect_status "$(delete_me '{"acknowledged":true}')" "204" "account deletion"
+expect_status "$(delete_me '{"acknowledged":true}')" "204" "a repeated deletion"
+expect_status "$(post_json /api/auth/login "${login_body}")" "401" "a login after deletion"
+me_status="$(curl --silent --output "${RESPONSE_BODY}" --write-out '%{http_code}' --header "Authorization: Bearer ${ACCESS_TOKEN}" "http://127.0.0.1:${APP_PORT}/api/users/me" || true)"
+expect_status "${me_status}" "401" "the profile of a deleted account"
+expect_status "$(cookie_post /api/auth/refresh "${deleted_cookie}")" "401" "a refresh after deletion"
+expect_status "$(post_json /api/auth/signup "{\"email\":\"${delete_email}\",\"password\":\"a fresh start password\",\"display_name\":\"Again\"}")" "202" "a signup reusing the freed address"
+login_body="${survivor_login_body}"
 sign_in
 
 echo "Verifying the general per-IP limit returns 429 with Retry-After."

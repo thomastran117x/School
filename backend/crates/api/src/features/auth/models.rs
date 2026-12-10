@@ -103,6 +103,15 @@ impl RequestAccepted {
     pub const ACCEPTED: Self = Self { status: "accepted" };
 }
 
+/// Body of `POST /api/auth/reauthenticate`.
+#[derive(Deserialize, Validate)]
+#[serde(deny_unknown_fields)]
+pub struct ReauthenticateRequest {
+    /// The signed-in account's current password.
+    #[validate(length(min = 1, max = MAX_LOGIN_PASSWORD_CHARS))]
+    pub password: String,
+}
+
 /// Body of `POST /api/auth/login`.
 ///
 /// The password is checked only for presence and size here; the signup policy

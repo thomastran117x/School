@@ -196,11 +196,21 @@ mod tests {
         features::auth::{
             access_token::{AccessTokenService, test_keys},
             identity::AccountStatus,
-            service::tests::FakeIdentityStore,
+            service::tests::{FakeIdentityStore, FakeSessions},
+            step_up::tests::FakeStepUps,
         },
         features::users::service::DefaultUserService,
         state::{AppState, test_support},
     };
+
+    /// A user service over `identities` and inert step-up and session fakes.
+    fn users(identities: FakeIdentityStore) -> DefaultUserService {
+        DefaultUserService::new(
+            Arc::new(identities),
+            Arc::new(FakeStepUps::default()),
+            Arc::new(FakeSessions::default()),
+        )
+    }
 
     async fn admin_only(admin: AdminPrincipal) -> Json<Value> {
         Json(json!({"user_id": admin.principal().user_id()}))
@@ -248,7 +258,7 @@ mod tests {
         let disabled =
             identities.insert("x@example.com", AccountStatus::Disabled, Role::Admin, None);
         let mut state = test_support::default_state().await;
-        state.users = Arc::new(DefaultUserService::new(Arc::new(identities)));
+        state.users = Arc::new(users(identities));
         Fixture {
             state,
             student,
@@ -466,10 +476,10 @@ mod tests {
     #[tokio::test]
     async fn identity_outage_is_503_for_active_account() {
         let mut f = fixture().await;
-        f.state.users = Arc::new(DefaultUserService::new(Arc::new(FakeIdentityStore {
+        f.state.users = Arc::new(users(FakeIdentityStore {
             unavailable: true,
             ..FakeIdentityStore::default()
-        })));
+        }));
         let student = token(&f.state, f.student, Role::Student);
         let (status, body) = call(&f.state, Method::GET, "/active", Some(&student), None).await;
         assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);

@@ -17,8 +17,8 @@ use super::{
     csrf::CsrfProtected,
     identity::EmailAddress,
     models::{
-        EmailRequest, LoginRequest, RequestAccepted, ResetPasswordRequest, SignupAccepted,
-        SignupRequest, TokenResponse, VerifyEmailRequest,
+        EmailRequest, LoginRequest, ReauthenticateRequest, RequestAccepted, ResetPasswordRequest,
+        SignupAccepted, SignupRequest, TokenResponse, VerifyEmailRequest,
     },
     refresh_store::IssuedSession,
     service::{Login, RefreshError, Session, Signup},
@@ -102,6 +102,26 @@ pub(super) async fn reset_password(
     state
         .recovery
         .reset_password(&request.token, request.password)
+        .await?;
+    Ok(no_store(StatusCode::NO_CONTENT.into_response()))
+}
+
+/// `POST /api/auth/reauthenticate`: confirms the signed-in user's password.
+///
+/// Requires a bearer token and consumes one `auth_account` token for the user.
+/// Returns `204` and unlocks one sensitive operation (such as account deletion)
+/// for five minutes; `401 invalid_credentials` for a wrong password or an
+/// account without one.
+pub(super) async fn reauthenticate(
+    State(state): State<AppState>,
+    principal: AuthenticatedPrincipal,
+    ValidatedJson(request): ValidatedJson<ReauthenticateRequest>,
+) -> Result<Response, AppError> {
+    let user_id = principal.user_id();
+    limit_account(&state.rate_limiter, &user_id.to_string()).await?;
+    state
+        .step_up
+        .reauthenticate(user_id, request.password)
         .await?;
     Ok(no_store(StatusCode::NO_CONTENT.into_response()))
 }
