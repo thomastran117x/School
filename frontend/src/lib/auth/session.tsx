@@ -11,6 +11,8 @@
  * - Refresh is single-flight within a tab and, where the Web Locks API exists,
  *   across tabs. The API treats a second use of a spent refresh token as theft
  *   and revokes the session, so two tabs must never refresh concurrently.
+ * - Refresh and password sign-in run one at a time. Otherwise a slow refresh
+ *   could answer 401 after a login and clear its new cookie and session.
  */
 
 import {
@@ -46,6 +48,15 @@ export interface SessionContextValue {
   /** Stores the result of a successful login. */
   signIn: (response: TokenResponse) => void;
   /**
+   * Signs in with email and password and stores the session.
+   *
+   * Waits for any refresh in progress (in this tab or, with Web Locks, another
+   * one) before sending the login, so an older refresh cannot undo it.
+   *
+   * @throws {ApiError} when the API rejects the attempt or is unreachable.
+   */
+  signInWithPassword: (email: string, password: string) => Promise<SessionUser>;
+  /**
    * Tries to resume a session from the refresh cookie.
    *
    * Resolves to the user, or `null` when there is no valid session (401).
@@ -60,6 +71,15 @@ export interface SessionContextValue {
 const SessionContext = createContext<SessionContextValue | null>(null);
 
 let inflight: Promise<TokenResponse | null> | null = null;
+/** Tail of the queue that runs refresh and sign-in strictly one at a time. */
+let queue: Promise<unknown> = Promise.resolve();
+
+/** Runs `work` after every earlier queued call, under the cross-tab lock. */
+function exclusive<T>(work: () => Promise<T>): Promise<T> {
+  const run = queue.then(() => withRefreshLock(work));
+  queue = run.catch(() => undefined);
+  return run;
+}
 
 /**
  * Calls `POST /api/auth/refresh` at most once at a time.
@@ -68,7 +88,7 @@ let inflight: Promise<TokenResponse | null> | null = null;
  * cross-tab lock and then refresh with the already rotated cookie.
  */
 export function refreshOnce(): Promise<TokenResponse | null> {
-  inflight ??= withRefreshLock(async () => {
+  inflight ??= exclusive(async () => {
     try {
       return await authApi.refresh();
     } catch (error) {
@@ -93,23 +113,53 @@ async function withRefreshLock<T>(work: () => Promise<T>): Promise<T> {
 export function SessionProvider({ children }: { children: ReactNode }) {
   const [status, setStatus] = useState<SessionStatus>("unknown");
   const [user, setUser] = useState<SessionUser | null>(null);
-  const [expiresIn, setExpiresIn] = useState<number | null>(null);
+  // Absolute expiry (ms since epoch). It differs for every issued token, so
+  // the renewal timer below re-arms after each successful refresh.
+  const [expiresAt, setExpiresAt] = useState<number | null>(null);
   const accessToken = useRef<string | null>(null);
+  // Bumped by every sign-in and sign-out; a refresh result is applied only if
+  // no newer change happened while it was in flight.
+  const generation = useRef(0);
 
   const apply = useCallback((response: TokenResponse | null) => {
     accessToken.current = response?.access_token ?? null;
     setUser(response?.user ?? null);
-    setExpiresIn(response?.expires_in ?? null);
+    setExpiresAt(response ? Date.now() + response.expires_in * 1000 : null);
     setStatus(response ? "authenticated" : "anonymous");
   }, []);
 
-  const restore = useCallback(async () => {
+  const signIn = useCallback(
+    (response: TokenResponse) => {
+      generation.current += 1;
+      apply(response);
+    },
+    [apply],
+  );
+
+  /** Refreshes and applies the result unless a newer sign-in or sign-out won. */
+  const refreshAndApply = useCallback(async () => {
+    const started = generation.current;
     const response = await refreshOnce();
-    apply(response);
-    return response?.user ?? null;
+    if (generation.current === started) apply(response);
+    return response;
   }, [apply]);
 
+  const restore = useCallback(async () => {
+    const response = await refreshAndApply();
+    return response?.user ?? null;
+  }, [refreshAndApply]);
+
+  const signInWithPassword = useCallback(
+    async (email: string, password: string) => {
+      const response = await exclusive(() => authApi.login(email, password));
+      signIn(response);
+      return response.user;
+    },
+    [signIn],
+  );
+
   const signOut = useCallback(async () => {
+    generation.current += 1;
     try {
       await authApi.logout();
     } finally {
@@ -117,30 +167,32 @@ export function SessionProvider({ children }: { children: ReactNode }) {
     }
   }, [apply]);
 
-  // Renew the access token shortly before it expires.
+  // Renew the access token shortly before it expires, after every new token.
   useEffect(() => {
-    if (expiresIn === null) return;
-    const delay = Math.max(expiresIn - REFRESH_LEEWAY_SECONDS, 5) * 1000;
+    if (expiresAt === null) return;
+    const delay = Math.max(
+      expiresAt - Date.now() - REFRESH_LEEWAY_SECONDS * 1000,
+      5_000,
+    );
     const timer = window.setTimeout(() => {
-      refreshOnce()
-        .then(apply)
-        .catch(() => {
-          // Outage: keep the current token; the next request or reload retries.
-        });
+      refreshAndApply().catch(() => {
+        // Outage: keep the current token; the next request or reload retries.
+      });
     }, delay);
     return () => window.clearTimeout(timer);
-  }, [expiresIn, apply]);
+  }, [expiresAt, refreshAndApply]);
 
   const value = useMemo<SessionContextValue>(
     () => ({
       status,
       user,
       getAccessToken: () => accessToken.current,
-      signIn: apply,
+      signIn,
+      signInWithPassword,
       restore,
       signOut,
     }),
-    [status, user, apply, restore, signOut],
+    [status, user, signIn, signInWithPassword, restore, signOut],
   );
 
   return <SessionContext value={value}>{children}</SessionContext>;

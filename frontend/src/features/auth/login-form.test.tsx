@@ -187,6 +187,25 @@ describe("LoginForm", () => {
     await waitFor(() => expect(router.replace).toHaveBeenCalledWith("/student"));
   });
 
+  it("waits for a slow session check before signing in", async () => {
+    let releaseRefresh: (response: Response) => void = () => {};
+    handlers["/api/auth/refresh"] = () =>
+      new Promise<Response>((resolve) => {
+        releaseRefresh = resolve;
+      });
+    const user = renderForm();
+    await user.type(screen.getByLabelText("Email address"), "ada@example.com");
+    await user.type(screen.getByLabelText("Password"), "correct horse battery");
+    await user.click(screen.getByRole("button", { name: "Sign in" }));
+
+    expect(callsTo("/api/auth/login")).toHaveLength(0);
+    releaseRefresh(await apiError(401, "unauthorized"));
+
+    await waitFor(() => expect(router.replace).toHaveBeenCalledWith("/student"));
+    expect(callsTo("/api/auth/login")).toHaveLength(1);
+    expect(router.replace).toHaveBeenCalledTimes(1);
+  });
+
   it("shows one generic inline message for rejected credentials", async () => {
     handlers["/api/auth/login"] = () => apiError(401, "invalid_credentials");
     const user = renderForm();

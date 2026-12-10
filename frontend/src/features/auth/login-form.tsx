@@ -9,7 +9,6 @@ import { Button } from "@/components/ui/button";
 import { PasswordField } from "@/components/ui/password-field";
 import { TextField } from "@/components/ui/text-field";
 import { ApiError } from "@/lib/api/client";
-import { login } from "@/lib/auth/api";
 import { useSession } from "@/lib/auth/session";
 import { roleHome } from "@/lib/auth/types";
 
@@ -88,7 +87,7 @@ function notice(reason: string | null): string | null {
 export function LoginForm() {
   const router = useRouter();
   const searchParams = useSearchParams();
-  const { signIn, restore } = useSession();
+  const { signInWithPassword, restore } = useSession();
 
   const [email, setEmail] = useState("");
   const [password, setPassword] = useState("");
@@ -129,9 +128,9 @@ export function LoginForm() {
     submitting.current = true;
     setPending(true);
     try {
-      const response = await login(email.trim(), password);
-      signIn(response);
-      router.replace(roleHome(response.user.role));
+      // Waits for the mount-time session check, so it cannot undo this login.
+      const user = await signInWithPassword(email.trim(), password);
+      router.replace(roleHome(user.role));
     } catch (error) {
       setFormError(describe(error));
       setPassword("");
