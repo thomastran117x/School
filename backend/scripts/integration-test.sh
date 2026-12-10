@@ -83,7 +83,15 @@ post_json() {
     local path=$1
     local body=$2
     shift 2
-    curl         --silent         --show-error         --output "${RESPONSE_BODY}"         --write-out '%{http_code}'         --header 'Content-Type: application/json'         --data "${body}"         "$@"         "http://127.0.0.1:${APP_PORT}${path}" || true
+    curl \
+        --silent \
+        --show-error \
+        --output "${RESPONSE_BODY}" \
+        --write-out '%{http_code}' \
+        --header 'Content-Type: application/json' \
+        --data "${body}" \
+        "$@" \
+        "http://127.0.0.1:${APP_PORT}${path}" || true
 }
 
 # Fails the run unless `actual` equals `expected`.
@@ -153,7 +161,14 @@ cargo test --locked -p backend-api --bin backend-api \
     -- --ignored
 
 echo "Checking atomic signup writes, duplicate emails, and concurrent signups."
-cargo test --locked -p backend-api --bin backend-api     features::auth::identity::store::tests::integration::     -- --ignored
+cargo test --locked -p backend-api --bin backend-api \
+    features::auth::identity::store::tests::integration:: \
+    -- --ignored
+
+echo "Checking that logout revokes the login's refresh session in Redis."
+cargo test --locked -p backend-api --bin backend-api \
+    features::auth::service::tests::integration:: \
+    -- --ignored
 
 echo "Checking refresh-session rotation, replay, revocation, concurrency, and expiry."
 cargo test --locked -p backend-api --bin backend-api \
@@ -217,6 +232,42 @@ cmp --silent "${TEST_TMP_DIR}/first-signup.json" "${RESPONSE_BODY}"
 admin_body="{\"email\":\"admin-${signup_email}\",\"password\":\"integration password\",\"display_name\":\"Admin\",\"role\":\"ADMIN\"}"
 expect_status "$(post_json /api/auth/signup "${admin_body}")" "422" "a signup requesting ADMIN"
 grep -q '"unknown_field"' "${RESPONSE_BODY}"
+
+echo "Verifying login, the current-user profile, and logout."
+login_body="{\"email\":\"${signup_email^^}\",\"password\":\"integration password\"}"
+expect_status "$(post_json /api/auth/login "${login_body}" --dump-header "${TEST_TMP_DIR}/login-headers")" "200" "a valid login"
+grep -q '"token_type":"Bearer"' "${RESPONSE_BODY}"
+grep -q '"role":"STUDENT"' "${RESPONSE_BODY}"
+grep -q '"email_verified":false' "${RESPONSE_BODY}"
+if grep -q 'school_refresh' "${RESPONSE_BODY}"; then
+    echo "The refresh token must only travel in the cookie." >&2
+    exit 1
+fi
+grep -qi '^set-cookie: school_refresh=[A-Za-z0-9_-]\{43\};.*HttpOnly' "${TEST_TMP_DIR}/login-headers"
+grep -qi '^set-cookie: .*SameSite=Strict' "${TEST_TMP_DIR}/login-headers"
+access_token="$(sed -n 's/.*"access_token":"\([^"]*\)".*/\1/p' "${RESPONSE_BODY}")"
+refresh_cookie="$(sed -n 's/^[Ss]et-[Cc]ookie: \(school_refresh=[^;]*\).*/\1/p' "${TEST_TMP_DIR}/login-headers" | tr -d '\r')"
+
+me_status="$(curl --silent --output "${RESPONSE_BODY}" --write-out '%{http_code}' \
+    --header "Authorization: Bearer ${access_token}" \
+    "http://127.0.0.1:${APP_PORT}/api/users/me" || true)"
+expect_status "${me_status}" "200" "the current-user profile"
+grep -q "\"email\":\"${signup_email}\"" "${RESPONSE_BODY}"
+expect_status "$(request_status "http://127.0.0.1:${APP_PORT}/api/users/me")" "401" "the profile without a token"
+
+wrong_body="{\"email\":\"${signup_email}\",\"password\":\"wrong password\"}"
+expect_status "$(post_json /api/auth/login "${wrong_body}")" "401" "a wrong password"
+cp "${RESPONSE_BODY}" "${TEST_TMP_DIR}/wrong-password.json"
+unknown_body="{\"email\":\"nobody-${signup_email}\",\"password\":\"integration password\"}"
+expect_status "$(post_json /api/auth/login "${unknown_body}")" "401" "an unknown email"
+# Identical apart from the request id.
+diff <(sed 's/"request_id":"[^"]*"//' "${TEST_TMP_DIR}/wrong-password.json") \
+    <(sed 's/"request_id":"[^"]*"//' "${RESPONSE_BODY}")
+
+expect_status "$(post_json /api/auth/logout '' --cookie "${refresh_cookie}")" "403" "a logout without the CSRF header"
+expect_status "$(post_json /api/auth/logout '' --cookie "${refresh_cookie}" \
+    --header 'X-CSRF-Protection: 1' --dump-header "${TEST_TMP_DIR}/logout-headers")" "204" "a logout"
+grep -qi '^set-cookie: school_refresh=;.*Max-Age=0' "${TEST_TMP_DIR}/logout-headers"
 
 echo "Verifying the general per-IP limit returns 429 with Retry-After."
 rate_limited=0

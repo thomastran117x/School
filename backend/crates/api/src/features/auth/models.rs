@@ -1,16 +1,25 @@
 //! Request and response bodies of the authentication endpoints.
 //!
 //! Request DTOs reject unknown fields, so a client cannot smuggle `role`,
-//! `account_status` or similar attributes into signup. None of them derive
-//! `Debug`, because they carry passwords.
+//! `account_status` or similar attributes into signup. Neither request bodies
+//! (passwords) nor [`TokenResponse`] (access token) derive `Debug`.
 
 use std::borrow::Cow;
 
+use sea_orm::{ActiveEnum, prelude::Uuid};
 use serde::{Deserialize, Serialize};
 use validator::{Validate, ValidationError};
 
-use super::{identity::EmailAddress, password};
+use super::{
+    identity::{EmailAddress, UserAccount},
+    password,
+    service::Session,
+};
 use crate::extract::rules;
+
+/// Upper bound on a submitted login password, in characters. Higher than the
+/// signup policy maximum so a policy change never locks out existing users.
+const MAX_LOGIN_PASSWORD_CHARS: u64 = 1_024;
 
 /// Body of `POST /api/auth/signup`.
 #[derive(Deserialize, Validate)]
@@ -44,6 +53,75 @@ impl SignupAccepted {
     pub const PENDING: Self = Self {
         status: "verification_pending",
     };
+}
+
+/// Body of `POST /api/auth/login`.
+///
+/// The password is checked only for presence and size here; the signup policy
+/// is not reapplied, so accounts created under an older policy can still sign in.
+#[derive(Deserialize, Validate)]
+#[serde(deny_unknown_fields)]
+pub struct LoginRequest {
+    /// Email address; matched case-insensitively.
+    #[validate(custom(function = "valid_email"))]
+    pub email: String,
+    /// Plaintext password.
+    #[validate(length(min = 1, max = MAX_LOGIN_PASSWORD_CHARS))]
+    pub password: String,
+}
+
+/// Body of a successful login or refresh.
+///
+/// The refresh token is never part of the body; it travels only in the
+/// HttpOnly cookie.
+#[derive(Serialize)]
+pub struct TokenResponse {
+    /// Compact JWT for the `Authorization: Bearer` header. Keep it in memory only.
+    pub access_token: String,
+    /// Always `Bearer`.
+    pub token_type: &'static str,
+    /// Access-token lifetime in seconds.
+    pub expires_in: u64,
+    /// The signed-in user.
+    pub user: UserSummary,
+}
+
+impl From<&Session> for TokenResponse {
+    fn from(session: &Session) -> Self {
+        Self {
+            access_token: session.access_token.token.clone(),
+            token_type: "Bearer",
+            expires_in: session.access_token.expires_in.as_secs(),
+            user: UserSummary::from(&session.account),
+        }
+    }
+}
+
+/// The client-visible fields of a signed-in user.
+#[derive(Debug, Serialize, PartialEq, Eq)]
+pub struct UserSummary {
+    /// Account id.
+    pub id: Uuid,
+    /// Email address as entered.
+    pub email: Option<String>,
+    /// Display name.
+    pub display_name: String,
+    /// `STUDENT` or `ADMIN`; the frontend uses it only to choose a landing page.
+    pub role: String,
+    /// Whether the email address has been verified.
+    pub email_verified: bool,
+}
+
+impl From<&UserAccount> for UserSummary {
+    fn from(account: &UserAccount) -> Self {
+        Self {
+            id: account.id,
+            email: account.email.clone(),
+            display_name: account.display_name.clone(),
+            role: account.role.to_value(),
+            email_verified: account.email_verified,
+        }
+    }
 }
 
 /// Validator adapter for [`EmailAddress::parse`].

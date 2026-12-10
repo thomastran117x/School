@@ -26,6 +26,7 @@ use crate::{
         },
         courses::cache::CourseCache,
         health::HealthService,
+        users::service::UserService,
     },
     infrastructure::{DatabaseClient, RedisClient},
     metrics::Metrics,
@@ -36,7 +37,6 @@ use crate::{
 /// Cloneable application state injected into Axum handlers.
 pub struct AppState {
     /// Validated application configuration, shared without copying.
-    #[allow(dead_code)] // Consumed by upcoming features; initialized once here.
     pub config: Arc<Settings>,
     /// Shared, bounded access to the application's MySQL pool.
     pub database: DatabaseClient,
@@ -55,6 +55,8 @@ pub struct AppState {
     pub(crate) access_tokens: Arc<AccessTokenService>,
     /// Authentication use cases (signup, login, refresh, logout).
     pub(crate) auth: Arc<dyn AuthService>,
+    /// User use cases (current profile).
+    pub(crate) users: Arc<dyn UserService>,
     /// Fail-open Redis cache for course catalogue reads.
     #[allow(dead_code)] // Consumed by the course catalogue service.
     pub(crate) course_cache: Arc<CourseCache>,
@@ -84,6 +86,8 @@ pub(crate) struct AppStateParts {
     pub(crate) access_tokens: Arc<AccessTokenService>,
     /// Authentication service implementation.
     pub(crate) auth: Arc<dyn AuthService>,
+    /// User service implementation.
+    pub(crate) users: Arc<dyn UserService>,
     /// Course catalogue cache.
     pub(crate) course_cache: Arc<CourseCache>,
     /// Prometheus metrics recorder.
@@ -104,6 +108,7 @@ impl AppState {
             refresh_sessions: parts.refresh_sessions,
             access_tokens: parts.access_tokens,
             auth: parts.auth,
+            users: parts.users,
             course_cache: parts.course_cache,
             metrics: parts.metrics,
             rate_limiter: parts.rate_limiter,
@@ -159,6 +164,7 @@ pub(crate) mod test_support {
             },
             courses::cache::CourseCache,
             health::{DependencyState, DependencyStatuses, HealthService, ReadinessReport},
+            users::service::DefaultUserService,
         },
         infrastructure::{DatabaseClient, RedisClient},
         metrics::Metrics,
@@ -203,6 +209,7 @@ pub(crate) mod test_support {
             AuthSettings {
                 refresh_token_ttl: Duration::from_secs(60),
                 refresh_family_max_lifetime: Duration::from_secs(120),
+                refresh_cookie_secure: true,
             },
         ));
         let course_cache = Arc::new(CourseCache::new(
@@ -211,10 +218,14 @@ pub(crate) mod test_support {
         ));
         let settings = Settings::for_tests();
         let access_tokens = Arc::new(AccessTokenService::new(&settings.jwt));
+        let identities = Arc::new(MySqlIdentityStore::new(database.clone()));
         let auth = Arc::new(DefaultAuthService::new(
-            Arc::new(MySqlIdentityStore::new(database.clone())),
+            identities.clone(),
             PasswordHashing::new(),
+            refresh_sessions.clone(),
+            access_tokens.clone(),
         ));
+        let users = Arc::new(DefaultUserService::new(identities));
         let metrics = Metrics::new().expect("fixed metric buckets are valid");
         // Effectively unlimited so unrelated router tests are never throttled.
         let rate_limiter = RateLimiter::new(
@@ -234,6 +245,7 @@ pub(crate) mod test_support {
             refresh_sessions,
             access_tokens,
             auth,
+            users,
             course_cache,
             metrics,
             rate_limiter,

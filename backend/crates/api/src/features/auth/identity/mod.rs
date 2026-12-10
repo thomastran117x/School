@@ -29,4 +29,6 @@ pub(crate) use models::{
     AccountStatus, IdentityModelError, IdentityProvider, NewExternalIdentity, NewLocalCredential,
     NewStudentAccount, PasswordAlgorithm, PasswordHash, Role,
 };
-pub(crate) use store::{IdentityStore, IdentityStoreError, MySqlIdentityStore, SignupOutcome};
+pub(crate) use store::{
+    IdentityStore, IdentityStoreError, LocalLogin, MySqlIdentityStore, SignupOutcome, UserAccount,
+};

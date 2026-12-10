@@ -3,10 +3,13 @@
 //! Each child module is a vertical slice that owns its transport handlers, models,
 //! service logic, and feature-local tests.
 
-/// Authentication: signup and the token, session and identity building blocks.
+/// Authentication: signup, login, logout and the token, session and identity
+/// building blocks.
 pub(crate) mod auth;
 /// Learning courses: the MySQL course and membership model, its transactional
 /// store, and catalogue read caching.
 pub(crate) mod courses;
 /// Liveness and datastore-readiness endpoints.
 pub(crate) mod health;
+/// The signed-in user's own profile.
+pub(crate) mod users;

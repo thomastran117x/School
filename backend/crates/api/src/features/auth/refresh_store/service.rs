@@ -247,6 +247,7 @@ mod tests {
         AuthSettings {
             refresh_token_ttl: token_ttl,
             refresh_family_max_lifetime: Duration::from_secs(60),
+            refresh_cookie_secure: true,
         }
     }
 

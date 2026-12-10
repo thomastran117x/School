@@ -48,7 +48,6 @@ const PARALLELISM: u32 = 1;
 
 /// A hash with production parameters whose password is unknown, used only to
 /// spend equal time on logins for accounts without a local credential.
-#[allow(dead_code)] // Consumed by login (AUTH-02).
 const DUMMY_HASH: &str = "$argon2id$v=19$m=19456,t=2,p=1$c2FsdHNhbHQ$aGFzaGhhc2hoYXNo";
 
 /// Validates a password against the policy.
@@ -121,7 +120,6 @@ impl PasswordHashing {
     }
 
     /// Returns whether `password` matches `hash`, in constant time.
-    #[allow(dead_code)] // Consumed by login (AUTH-02).
     ///
     /// # Errors
     ///
@@ -137,7 +135,6 @@ impl PasswordHashing {
     }
 
     /// Spends one verification's worth of time without a real credential.
-    #[allow(dead_code)] // Consumed by login (AUTH-02).
     ///
     /// The outcome is always "no match"; it exists only to equalize timing.
     pub async fn verify_dummy(&self, password: String) {
@@ -164,7 +161,6 @@ impl PasswordHashing {
 }
 
 /// Verifies against a PHC string, using the parameters recorded in the hash.
-#[allow(dead_code)] // Consumed by login (AUTH-02).
 fn verify_phc(password: &str, phc: &str) -> Result<bool, PasswordError> {
     let parsed = PhcHash::new(phc).map_err(|_| PasswordError::MalformedHash)?;
     match argon2().verify_password(password.as_bytes(), &parsed) {
