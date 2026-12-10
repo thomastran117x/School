@@ -5,7 +5,7 @@
 //!
 //! The user id always comes from the verified access token, never from the
 //! request, so a caller can only ever read their own record. Lookup and the
-//! account-lifecycle policy live in [`service::UserService`].
+//! account-lifecycle policy live in [`UserService`](crate::features::users::service::UserService).
 
 mod handlers;
 mod models;
