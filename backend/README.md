@@ -331,6 +331,32 @@ Routes live in `crates/api/src/features/auth/` and are mounted below `/api/auth`
 - `200` with `{"id", "email", "display_name", "role", "email_verified", "created_at"}`. Role and verification are read from MySQL. Credentials and lifecycle fields are never included.
 - `401` `unauthorized` for a missing, malformed, expired or wrongly signed token. Also `401` when the account no longer exists or may not sign in, so a still-valid token cannot read a closed account. `503` when MySQL is down.
 
+### Authorization
+
+Every protected route authorizes through a shared extractor in `crates/api/src/features/auth/guard.rs`. No handler parses tokens itself. User ids and roles are never taken from a request body, query or path: they come from the verified access token or from MySQL.
+
+| Extractor | Checks | `401` | `403` | Use for |
+| --- | --- | --- | --- | --- |
+| `AuthenticatedPrincipal` | valid access token | missing, malformed, expired, wrong key, issuer or audience | never | any signed-in user |
+| `AdminPrincipal` / `StudentPrincipal` | token, plus the token's role (exact match) | as above | role differs | role-gated reads |
+| `ActiveAccount` | token, plus the account re-read through `UserService::current_user` | as above, or the account is missing, disabled, pending deletion or deleted | `require_role` fails against the **current** role | mutations and other sensitive operations |
+
+A MySQL outage makes `ActiveAccount` return `503` `service_unavailable`.
+
+```rust
+async fn list_courses(admin: AdminPrincipal) -> … { … }
+
+async fn publish_course(account: ActiveAccount, …) -> Result<…, AppError> {
+    let admin = account.require_role(Role::Admin)?; // current role, from MySQL
+    …
+}
+```
+
+- **Token roles are snapshots.** A demoted admin keeps passing `AdminPrincipal`, and a disabled account keeps passing token-only guards, until the access token expires (at most `JWT_ACCESS_TOKEN_TTL_SECONDS`). Mutations must therefore use `ActiveAccount`, which sees the change on the next request. Refresh also re-reads the account, so the next access token carries the new role, or no token is issued for a closed account.
+- **Roles match exactly.** An admin does not pass `StudentPrincipal`. Routes open to every signed-in user take `AuthenticatedPrincipal`.
+- **Object ownership is enforced in queries**, not only at the route. Load rows filtered by `principal.user_id()`, for example `/api/users/me` reads only the caller's row. Never accept an owner id from the client.
+- **No elevation path.** Signup rejects `role` and every other unknown field, and accounts are created as `STUDENT`. No endpoint assigns `ADMIN`. Global instructor provisioning is #123. Course-scoped instructor and student permissions come from memberships through the course guard (#117), not from global roles.
+
 ### Identity model
 
 `features/auth/identity` holds the SeaORM entities and value types for users, password credentials, and linked OAuth identities, plus the `IdentityStore` contract and its MySQL implementation. Handlers and services depend on the trait, so router tests run without MySQL. Its rules are described in [Identity schema](#identity-schema).
@@ -389,7 +415,7 @@ Store the private key in your secret manager, never in the repository. `.env.exa
 
 If a key is compromised, skip the overlap: remove the key everywhere at once. Every token it signed fails immediately, and clients must use their refresh token to get a new access token.
 
-**Limitation: no revocation before expiry.** Access tokens are deliberately stateless. A token stays valid until `exp`, even if the user logs out, is disabled or deleted, or changes role. The role in a principal is a snapshot taken when the token was issued. Exposure is bounded by `JWT_ACCESS_TOKEN_TTL_SECONDS + JWT_CLOCK_SKEW_SECONDS` (15.5 minutes by default). Sensitive operations must also check the account's current status and role in MySQL (AUTH-04). Logout and revocation act on refresh sessions, which stops any further access tokens from being issued.
+**Limitation: no revocation before expiry.** Access tokens are deliberately stateless. A token stays valid until `exp`, even if the user logs out, is disabled or deleted, or changes role. The role in a principal is a snapshot taken when the token was issued. Exposure is bounded by `JWT_ACCESS_TOKEN_TTL_SECONDS + JWT_CLOCK_SKEW_SECONDS` (15.5 minutes by default). Sensitive operations must also check the account's current status and role in MySQL, through the `ActiveAccount` guard (see [Authorization](#authorization)). Logout and revocation act on refresh sessions, which stops any further access tokens from being issued.
 
 The Compose OpenSearch service disables its security plugin for local development only. Do not expose it to an untrusted network or copy that setting into a production deployment.
 

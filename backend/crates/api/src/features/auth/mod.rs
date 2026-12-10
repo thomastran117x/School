@@ -8,6 +8,10 @@
 //!   (AUTH-07).
 //! - `POST /logout-all` revokes every session of the bearer (AUTH-07).
 //!
+//! Authorization guards for every protected route live in
+//! [`guard`](crate::features::auth::guard)
+//! (AUTH-04).
+//!
 //! Building blocks: the stateless JWT access-token service and its
 //! `AuthenticatedPrincipal` extractor (AUTH-06), the Redis refresh-session store
 //! (REDIS-02), the MySQL identity model and store (AUTH-01), and Argon2id
@@ -19,12 +23,15 @@
 //! limit; a strict per-IP budget there would throttle users behind a shared
 //! campus NAT on every page load.
 
-// Issuance is called by login and refresh, and the extractor by role guards,
-// which land in later slices.
+// Some accessors and error labels are only exercised by tests.
 #[allow(dead_code, unused_imports)]
 pub(crate) mod access_token;
 mod cookie;
 mod csrf;
+// Role guards have no production caller until course and admin routes land
+// (#14, #117, #123).
+#[allow(dead_code)]
+pub(crate) mod guard;
 mod handlers;
 // Entity types and OAuth insert models are consumed by AUTH-08/09.
 #[allow(dead_code, unused_imports)]
