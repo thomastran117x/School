@@ -31,6 +31,8 @@ export interface ProviderButtonsProps {
   accessToken?: string | null;
   /** Button text; defaults to "Continue with {provider}". */
   label?: (provider: string) => string;
+  /** Called just before the browser leaves for the provider. */
+  onStart?: (provider: OAuthProvider) => void;
 }
 
 function describe(error: unknown, provider: string): FormError {
@@ -63,6 +65,7 @@ export function ProviderButtons({
   intent = "signin",
   accessToken,
   label = (provider) => `Continue with ${provider}`,
+  onStart,
 }: ProviderButtonsProps) {
   const [pending, setPending] = useState<OAuthProvider | null>(null);
   const [error, setError] = useState<FormError | null>(null);
@@ -75,6 +78,7 @@ export function ProviderButtons({
     setError(null);
     try {
       const { authorization_url } = await startOAuth(provider, intent, accessToken);
+      onStart?.(provider);
       navigation.assign(authorization_url);
     } catch (failure) {
       setError(describe(failure, PROVIDER_NAMES[provider]));

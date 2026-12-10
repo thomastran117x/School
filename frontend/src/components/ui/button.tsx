@@ -1,12 +1,14 @@
 import type { ButtonHTMLAttributes } from "react";
 
-type Variant = "primary" | "secondary";
+type Variant = "primary" | "secondary" | "destructive" | "ghost";
 
 const variants: Record<Variant, string> = {
   primary:
     "bg-primary text-white hover:bg-primary-hover disabled:hover:bg-primary",
   secondary:
     "border border-border bg-surface text-foreground hover:bg-surface-muted disabled:hover:bg-surface",
+  destructive: "bg-danger text-white hover:opacity-90 disabled:hover:opacity-70",
+  ghost: "text-primary hover:bg-surface-muted disabled:hover:bg-transparent",
 };
 
 /** Props for {@link Button}. */
@@ -18,7 +20,11 @@ export interface ButtonProps extends ButtonHTMLAttributes<HTMLButtonElement> {
   pendingLabel?: string;
 }
 
-/** Button with the design system's primary and secondary styles. */
+/**
+ * Button with the design system's variants: one `primary` action per context,
+ * `secondary` and `ghost` for the rest, and `destructive` only for actions that
+ * delete or cannot be undone.
+ */
 export function Button({
   variant = "primary",
   pending = false,
