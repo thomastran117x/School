@@ -20,7 +20,10 @@ use opensearch::OpenSearch;
 use crate::{
     config::Settings,
     features::{
-        auth::{access_token::AccessTokenService, refresh_store::RefreshSessionStore},
+        auth::{
+            access_token::AccessTokenService, refresh_store::RefreshSessionStore,
+            service::AuthService,
+        },
         courses::cache::CourseCache,
         health::HealthService,
     },
@@ -50,6 +53,8 @@ pub struct AppState {
     pub(crate) refresh_sessions: Arc<dyn RefreshSessionStore>,
     /// Stateless access-token signer and verifier; needs no datastore.
     pub(crate) access_tokens: Arc<AccessTokenService>,
+    /// Authentication use cases (signup, login, refresh, logout).
+    pub(crate) auth: Arc<dyn AuthService>,
     /// Fail-open Redis cache for course catalogue reads.
     #[allow(dead_code)] // Consumed by the course catalogue service.
     pub(crate) course_cache: Arc<CourseCache>,
@@ -77,6 +82,8 @@ pub(crate) struct AppStateParts {
     pub(crate) refresh_sessions: Arc<dyn RefreshSessionStore>,
     /// Access-token service.
     pub(crate) access_tokens: Arc<AccessTokenService>,
+    /// Authentication service implementation.
+    pub(crate) auth: Arc<dyn AuthService>,
     /// Course catalogue cache.
     pub(crate) course_cache: Arc<CourseCache>,
     /// Prometheus metrics recorder.
@@ -96,6 +103,7 @@ impl AppState {
             health: parts.health,
             refresh_sessions: parts.refresh_sessions,
             access_tokens: parts.access_tokens,
+            auth: parts.auth,
             course_cache: parts.course_cache,
             metrics: parts.metrics,
             rate_limiter: parts.rate_limiter,
@@ -144,9 +152,13 @@ pub(crate) mod test_support {
             RateLimitSettings, RedisSettings, RedisTlsMode, Settings,
         },
         features::{
-            auth::{access_token::AccessTokenService, refresh_store::RedisRefreshSessionStore},
+            auth::{
+                access_token::AccessTokenService, identity::MySqlIdentityStore,
+                password::PasswordHashing, refresh_store::RedisRefreshSessionStore,
+                service::DefaultAuthService,
+            },
             courses::cache::CourseCache,
-            health::HealthService,
+            health::{DependencyState, DependencyStatuses, HealthService, ReadinessReport},
         },
         infrastructure::{DatabaseClient, RedisClient},
         metrics::Metrics,
@@ -199,6 +211,10 @@ pub(crate) mod test_support {
         ));
         let settings = Settings::for_tests();
         let access_tokens = Arc::new(AccessTokenService::new(&settings.jwt));
+        let auth = Arc::new(DefaultAuthService::new(
+            Arc::new(MySqlIdentityStore::new(database.clone())),
+            PasswordHashing::new(),
+        ));
         let metrics = Metrics::new().expect("fixed metric buckets are valid");
         // Effectively unlimited so unrelated router tests are never throttled.
         let rate_limiter = RateLimiter::new(
@@ -217,10 +233,30 @@ pub(crate) mod test_support {
             health,
             refresh_sessions,
             access_tokens,
+            auth,
             course_cache,
             metrics,
             rate_limiter,
         })
+    }
+
+    /// [`lazy_state`] with a readiness service that always reports every
+    /// dependency up. Feature tests replace individual services on the result
+    /// (for example `state.auth = Arc::new(stub)`).
+    pub(crate) async fn default_state() -> AppState {
+        lazy_state(Arc::new(AlwaysUp)).await
+    }
+
+    /// Readiness stub reporting every dependency as up.
+    struct AlwaysUp;
+
+    #[async_trait::async_trait]
+    impl HealthService for AlwaysUp {
+        async fn check(&self, _database: &DatabaseClient) -> ReadinessReport {
+            ReadinessReport {
+                dependencies: DependencyStatuses::all(DependencyState::Up),
+            }
+        }
     }
 }
 

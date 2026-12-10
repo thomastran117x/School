@@ -52,8 +52,11 @@ pub fn router_with(state: AppState, http: &HttpSettings) -> Router {
         .rate_limiter
         .ip_limit(state.rate_limiter.policies().general_ip);
 
+    let auth = features::auth::router(&state.rate_limiter);
+
     let router = Router::new()
         .nest("/health", features::health::router())
+        .nest("/api/auth", auth)
         .fallback(error_pages::not_found)
         .with_state(state)
         .layer(RequestBodyLimitLayer::new(http.max_body_bytes))

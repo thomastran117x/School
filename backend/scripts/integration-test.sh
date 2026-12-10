@@ -77,6 +77,27 @@ scrape_metrics() {
     curl --silent --show-error --fail         --header "Authorization: Bearer ${METRICS_BEARER_TOKEN}"         --output "${RESPONSE_BODY}"         "http://127.0.0.1:${METRICS_PORT}/metrics"
 }
 
+# POSTs a JSON body to the API. Prints the status; the body lands in RESPONSE_BODY.
+# Extra arguments are passed to curl (for example --header or --cookie-jar).
+post_json() {
+    local path=$1
+    local body=$2
+    shift 2
+    curl         --silent         --show-error         --output "${RESPONSE_BODY}"         --write-out '%{http_code}'         --header 'Content-Type: application/json'         --data "${body}"         "$@"         "http://127.0.0.1:${APP_PORT}${path}" || true
+}
+
+# Fails the run unless `actual` equals `expected`.
+expect_status() {
+    local actual=$1
+    local expected=$2
+    local description=$3
+    if [[ "${actual}" != "${expected}" ]]; then
+        echo "Expected ${expected} for ${description}, got ${actual}:" >&2
+        cat "${RESPONSE_BODY}" >&2 || true
+        return 1
+    fi
+}
+
 wait_for_status() {
     local url=$1
     local expected=$2
@@ -131,6 +152,9 @@ cargo test --locked -p backend-api --bin backend-api \
     infrastructure::cache::tests::integration:: \
     -- --ignored
 
+echo "Checking atomic signup writes, duplicate emails, and concurrent signups."
+cargo test --locked -p backend-api --bin backend-api     features::auth::identity::store::tests::integration::     -- --ignored
+
 echo "Checking refresh-session rotation, replay, revocation, concurrency, and expiry."
 cargo test --locked -p backend-api --bin backend-api \
     features::auth::refresh_store::service::tests::integration:: \
@@ -179,6 +203,20 @@ grep -q 'dependency_up{dependency="mysql"} 1' "${RESPONSE_BODY}"
 grep -q 'dependency_up{dependency="redis"} 1' "${RESPONSE_BODY}"
 grep -q 'dependency_up{dependency="opensearch"} 1' "${RESPONSE_BODY}"
 grep -q 'http_requests_total{method="GET",route="/health/live",status="200"}' "${RESPONSE_BODY}"
+
+# Authentication checks run before the general rate-limit probe exhausts this
+# client's budget.
+echo "Verifying signup is non-enumerating and rejects privileged fields."
+signup_email="student-$(date +%s%N)@example.com"
+signup_body="{\"email\":\"${signup_email}\",\"password\":\"integration password\",\"display_name\":\"Integration Student\"}"
+expect_status "$(post_json /api/auth/signup "${signup_body}")" "202" "a new signup"
+cp "${RESPONSE_BODY}" "${TEST_TMP_DIR}/first-signup.json"
+duplicate_body="{\"email\":\"${signup_email^^}\",\"password\":\"another password\",\"display_name\":\"Duplicate\"}"
+expect_status "$(post_json /api/auth/signup "${duplicate_body}")" "202" "a duplicate signup"
+cmp --silent "${TEST_TMP_DIR}/first-signup.json" "${RESPONSE_BODY}"
+admin_body="{\"email\":\"admin-${signup_email}\",\"password\":\"integration password\",\"display_name\":\"Admin\",\"role\":\"ADMIN\"}"
+expect_status "$(post_json /api/auth/signup "${admin_body}")" "422" "a signup requesting ADMIN"
+grep -q '"unknown_field"' "${RESPONSE_BODY}"
 
 echo "Verifying the general per-IP limit returns 429 with Retry-After."
 rate_limited=0

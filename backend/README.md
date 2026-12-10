@@ -264,9 +264,24 @@ Refresh sessions are auth-critical and share Redis with disposable caches. Full 
 
 **Stale-fill protection.** Readers record the counter before querying MySQL and fill the cache with a Lua script that writes only if the counter is unchanged. A read that overlaps a status change, such as archiving, therefore cannot re-cache the earlier row. Invalidation itself is an unconditional `MULTI`/`EXEC` group built with `Cache::atomic`. The scripts assume a single Redis node; a clustered deployment would need hash tags.
 
+### Authentication API
+
+Routes live in `crates/api/src/features/auth/` and are mounted below `/api/auth`. Every route sits behind the fail-closed `auth_ip` limit. Routes that take an email also consume one `auth_account` token for the normalized address. Responses set `Cache-Control: no-store`. A MySQL or Redis outage returns `503` `service_unavailable`, and no partial state is left behind.
+
+**`POST /api/auth/signup`** registers a student.
+
+- Body: `{"email", "password", "display_name"}`. Unknown fields such as `role` or `account_status` are rejected with `422` `unknown_field`, so a client can never choose its role. The account is always `STUDENT` / `UNVERIFIED`.
+- Email: trimmed, at most 254 characters, syntactically valid. Uniqueness and lookup use the Unicode lower-case of the trimmed address (`EmailAddress` in `identity/email.rs`). Rate limits use the same form.
+- Password policy: 12 to 128 characters, not only whitespace. Field error codes are `too_short`, `too_long` and `blank`. There are no composition rules (NIST SP 800-63B). The password is hashed with Argon2id (`m=19456 KiB, t=2, p=1`, random salt) on the blocking pool. The number of concurrent hashes is bounded by CPU parallelism. Only the PHC string is stored.
+- Display name: 1 to 120 characters, not blank; stored trimmed.
+- Response: `202 Accepted` with `{"status":"verification_pending"}` for **every** valid request, including an address that is already registered. The password is hashed in both cases, so neither the body nor the timing reveals whether an account exists. No session or cookie is issued.
+- Atomicity: the `users` and `local_credentials` rows are inserted in one transaction. Concurrent signups for one address are decided by `uq_users_normalized_email`: exactly one wins and the others are treated as duplicates.
+- Errors: `400` for non-JSON, `422` for invalid fields, `429`/`503` from the rate limiter, `503` `service_unavailable` when MySQL is unavailable.
+- **Unverified accounts.** Verification email delivery is owned by AUTH-13 (#39) and is not sent yet. It will hook into `DefaultAuthService::signup` after the account is created. If delivery fails, the account stays `UNVERIFIED` and the user can request a new link. Unverified accounts may sign in; responses expose `email_verified: false`, and AUTH-13 gates sensitive operations on verification.
+
 ### Identity model
 
-`features/auth/identity` holds the SeaORM entities and value types for users, password credentials, and linked OAuth identities. Its rules are described in [Identity schema](#identity-schema).
+`features/auth/identity` holds the SeaORM entities and value types for users, password credentials, and linked OAuth identities, plus the `IdentityStore` contract and its MySQL implementation. Handlers and services depend on the trait, so router tests run without MySQL. Its rules are described in [Identity schema](#identity-schema).
 
 ### Refresh sessions
 
