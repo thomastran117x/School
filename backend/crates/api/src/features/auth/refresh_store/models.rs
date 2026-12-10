@@ -13,6 +13,9 @@ pub struct IssuedSession {
     pub family_id: String,
     /// The user that owns the session.
     pub user_id: String,
+    /// The account's session version when the session was opened. The session may
+    /// be refreshed only while the account still has this version.
+    pub session_version: u32,
     /// Lifetime of this token from the moment it was issued.
     pub expires_in: Duration,
 }
@@ -24,6 +27,7 @@ impl fmt::Debug for IssuedSession {
             .field("token", &"<redacted>")
             .field("family_id", &self.family_id)
             .field("user_id", &self.user_id)
+            .field("session_version", &self.session_version)
             .field("expires_in", &self.expires_in)
             .finish()
     }

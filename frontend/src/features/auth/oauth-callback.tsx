@@ -11,7 +11,13 @@ import { roleHome } from "@/lib/auth/types";
 import { LINK_CLASS } from "./form-errors";
 
 /** Results that belong to the account settings page, which explains them. */
-const ACCOUNT_RESULTS = new Set(["linked", "already_linked", "reauthenticated", "wrong_account"]);
+const ACCOUNT_RESULTS = new Set([
+  "linked",
+  "already_linked",
+  "reauthenticated",
+  "wrong_account",
+  "fresh_login_required",
+]);
 
 interface Explanation {
   title: string;

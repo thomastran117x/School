@@ -91,6 +91,8 @@ pub(crate) enum TokenRejection {
     Invalid,
     /// The issuer is not this provider's.
     Issuer,
+    /// The signing key is not published for the token's issuer.
+    KeyIssuer,
     /// Issued in the future.
     IssuedInFuture,
     /// The nonce does not match this sign-in.
@@ -109,6 +111,7 @@ impl TokenRejection {
             Self::KeysUnavailable => "keys_unavailable",
             Self::Invalid => "invalid",
             Self::Issuer => "issuer",
+            Self::KeyIssuer => "key_issuer",
             Self::IssuedInFuture => "issued_in_future",
             Self::Nonce => "nonce",
             Self::Subject => "subject",
@@ -140,12 +143,15 @@ pub(crate) async fn verify(
     validation.set_audience(&[config.settings.client_id.as_str()]);
     validation.set_required_spec_claims(&["exp", "iat", "iss", "aud", "sub"]);
     validation.leeway = LEEWAY_SECONDS;
-    let claims = decode::<Claims>(token, &key, &validation)
+    let claims = decode::<Claims>(token, &key.decoding, &validation)
         .map_err(|_| TokenRejection::Invalid)?
         .claims;
 
     if !config.accepts_issuer(&claims.iss, claims.tid.as_deref()) {
         return Err(TokenRejection::Issuer);
+    }
+    if !config.accepts_signing_key(key.issuer.as_deref(), &claims.iss, claims.tid.as_deref()) {
+        return Err(TokenRejection::KeyIssuer);
     }
     let now = SystemTime::now()
         .duration_since(UNIX_EPOCH)
