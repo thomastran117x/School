@@ -28,6 +28,8 @@
 pub(crate) mod access_token;
 mod cookie;
 mod csrf;
+// Tokens are minted by the mail worker; redemption arrives with AUTH-13 (#39).
+pub(crate) mod email_token;
 // Role guards have no production caller until course and admin routes land
 // (#14, #117, #123).
 #[allow(dead_code)]
@@ -40,6 +42,7 @@ mod models;
 pub(crate) mod password;
 pub(crate) mod refresh_store;
 pub(crate) mod service;
+pub(crate) mod token;
 
 use axum::{Router, middleware::from_fn_with_state, routing::post};
 

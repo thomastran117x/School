@@ -11,5 +11,7 @@ pub(crate) mod auth;
 pub(crate) mod courses;
 /// Liveness and datastore-readiness endpoints.
 pub(crate) mod health;
+/// Transactional email: the Redis outbox and its delivery worker.
+pub(crate) mod mail;
 /// The signed-in user's own profile.
 pub(crate) mod users;

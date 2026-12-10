@@ -38,6 +38,16 @@ pub enum KeyNamespace {
     UserSessions,
     /// Course catalogue read cache and its invalidation counters. Default TTL: 5 minutes.
     Course,
+    /// Mail outbox stream. Its expiry is refreshed on every enqueue. Default TTL: 30 days.
+    MailOutbox,
+    /// Messages that exhausted their delivery attempts. Default TTL: 30 days.
+    MailDeadLetter,
+    /// One email verification or password-reset token, identified by its SHA-256
+    /// hash. Default TTL: 24 hours.
+    EmailToken,
+    /// Pointer from a user and purpose to that user's current email token, so a new
+    /// token replaces the previous one. Default TTL: 24 hours.
+    EmailTokenUser,
 }
 
 impl KeyNamespace {
@@ -52,6 +62,10 @@ impl KeyNamespace {
             Self::RefreshFamily => "refresh_family",
             Self::UserSessions => "user_sessions",
             Self::Course => "course",
+            Self::MailOutbox => "mail_outbox",
+            Self::MailDeadLetter => "mail_dead_letter",
+            Self::EmailToken => "email_token",
+            Self::EmailTokenUser => "email_token_user",
         }
     }
 
@@ -63,7 +77,10 @@ impl KeyNamespace {
             Self::RateLimit => Duration::from_secs(60),
             Self::Lock => Duration::from_secs(30),
             Self::RefreshToken => Duration::from_secs(7 * 24 * 60 * 60),
-            Self::RefreshFamily | Self::UserSessions => Duration::from_secs(30 * 24 * 60 * 60),
+            Self::RefreshFamily | Self::UserSessions | Self::MailOutbox | Self::MailDeadLetter => {
+                Duration::from_secs(30 * 24 * 60 * 60)
+            }
+            Self::EmailToken | Self::EmailTokenUser => Duration::from_secs(24 * 60 * 60),
         }
     }
 }
@@ -153,6 +170,10 @@ mod tests {
             KeyNamespace::RefreshFamily,
             KeyNamespace::UserSessions,
             KeyNamespace::Course,
+            KeyNamespace::MailOutbox,
+            KeyNamespace::MailDeadLetter,
+            KeyNamespace::EmailToken,
+            KeyNamespace::EmailTokenUser,
         ] {
             assert!(namespace.default_ttl() > Duration::ZERO);
             assert!(namespace.default_ttl() <= MAX_TTL);
