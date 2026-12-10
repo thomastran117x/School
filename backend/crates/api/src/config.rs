@@ -232,6 +232,12 @@ pub struct RateLimitSettings {
     pub auth_ip: BucketSettings,
     /// Per-account limit for authentication attempts.
     pub auth_account: BucketSettings,
+    /// Per-IP limit for the cookie routes (refresh, logout).
+    pub auth_refresh: BucketSettings,
+    /// Per-IP limit for the email-link routes (verify, resend, forgot, reset).
+    pub auth_recovery_ip: BucketSettings,
+    /// Per-address limit for requests that send email (resend, forgot).
+    pub auth_email: BucketSettings,
     /// Maximum buckets held by the in-process fallback while Redis is down.
     pub fallback_max_entries: usize,
 }
@@ -251,6 +257,19 @@ impl Default for RateLimitSettings {
             },
             auth_account: BucketSettings {
                 capacity: 5,
+                refill_per_minute: 1,
+            },
+            // As generous as general traffic: a campus NAT refreshes for many users.
+            auth_refresh: BucketSettings {
+                capacity: 120,
+                refill_per_minute: 120,
+            },
+            auth_recovery_ip: BucketSettings {
+                capacity: 10,
+                refill_per_minute: 10,
+            },
+            auth_email: BucketSettings {
+                capacity: 3,
                 refill_per_minute: 1,
             },
             fallback_max_entries: 10_000,
@@ -1049,10 +1068,27 @@ fn rate_limit_settings(
         "RATE_LIMIT_AUTH_ACCOUNT_REFILL_PER_MINUTE",
         defaults.auth_account,
     )?;
-    if auth_ip.capacity > general_ip.capacity
-        || auth_ip.refill_per_minute > general_ip.refill_per_minute
-    {
-        return Err(ConfigError::AuthRateLimitLooserThanGeneral);
+    let auth_refresh = bucket(
+        "RATE_LIMIT_AUTH_REFRESH_IP_CAPACITY",
+        "RATE_LIMIT_AUTH_REFRESH_IP_REFILL_PER_MINUTE",
+        defaults.auth_refresh,
+    )?;
+    let auth_recovery_ip = bucket(
+        "RATE_LIMIT_AUTH_RECOVERY_IP_CAPACITY",
+        "RATE_LIMIT_AUTH_RECOVERY_IP_REFILL_PER_MINUTE",
+        defaults.auth_recovery_ip,
+    )?;
+    let auth_email = bucket(
+        "RATE_LIMIT_AUTH_EMAIL_CAPACITY",
+        "RATE_LIMIT_AUTH_EMAIL_REFILL_PER_MINUTE",
+        defaults.auth_email,
+    )?;
+    for ip_policy in [&auth_ip, &auth_refresh, &auth_recovery_ip] {
+        if ip_policy.capacity > general_ip.capacity
+            || ip_policy.refill_per_minute > general_ip.refill_per_minute
+        {
+            return Err(ConfigError::AuthRateLimitLooserThanGeneral);
+        }
     }
     let fallback_max_entries: usize = parse(get, "RATE_LIMIT_FALLBACK_MAX_ENTRIES", "10000")?;
     if !(1..=1_000_000).contains(&fallback_max_entries) {
@@ -1075,6 +1111,9 @@ fn rate_limit_settings(
         general_ip,
         auth_ip,
         auth_account,
+        auth_refresh,
+        auth_recovery_ip,
+        auth_email,
         fallback_max_entries,
     })
 }
@@ -1567,8 +1606,10 @@ pub enum ConfigError {
     /// `TRUSTED_PROXY_CIDRS` contained an entry that is not an IP or CIDR range.
     #[error("TRUSTED_PROXY_CIDRS contains an invalid address or range: {0:?}")]
     InvalidTrustedProxy(String),
-    /// The authentication rate limit was configured looser than the general limit.
-    #[error("RATE_LIMIT_AUTH_IP_* must not be looser than RATE_LIMIT_GENERAL_IP_*")]
+    /// A per-IP authentication rate limit was configured looser than the general limit.
+    #[error(
+        "RATE_LIMIT_AUTH_IP_*, RATE_LIMIT_AUTH_REFRESH_IP_* and RATE_LIMIT_AUTH_RECOVERY_IP_* must not be looser than RATE_LIMIT_GENERAL_IP_*"
+    )]
     AuthRateLimitLooserThanGeneral,
     /// The list or negative cache TTL exceeded the detail cache TTL.
     #[error(
@@ -2538,5 +2579,39 @@ mod tests {
             with(&microsoft[..3]).err(),
             Some(ConfigError::OAuthRequiresFrontend)
         );
+    }
+
+    #[test]
+    fn dedicated_auth_policies_default_sensibly_and_stay_within_general() {
+        let with = |extra: &[(&'static str, &'static str)]| {
+            let mut values = required_values();
+            values.extend_from_slice(extra);
+            settings(&values)
+        };
+        let loaded = with(&[]).unwrap().rate_limit;
+        assert_eq!(loaded.auth_refresh.capacity, loaded.general_ip.capacity);
+        assert_eq!(loaded.auth_recovery_ip.capacity, 10);
+        assert_eq!(loaded.auth_email.capacity, 3);
+        assert_eq!(loaded.auth_email.refill_per_minute, 1);
+
+        let custom = with(&[
+            ("RATE_LIMIT_AUTH_EMAIL_CAPACITY", "2"),
+            ("RATE_LIMIT_AUTH_RECOVERY_IP_CAPACITY", "20"),
+        ])
+        .unwrap()
+        .rate_limit;
+        assert_eq!(custom.auth_email.capacity, 2);
+        assert_eq!(custom.auth_recovery_ip.capacity, 20);
+
+        for key in [
+            "RATE_LIMIT_AUTH_REFRESH_IP_CAPACITY",
+            "RATE_LIMIT_AUTH_RECOVERY_IP_CAPACITY",
+        ] {
+            assert_eq!(
+                with(&[(key, "500")]).err(),
+                Some(ConfigError::AuthRateLimitLooserThanGeneral),
+                "{key}"
+            );
+        }
     }
 }

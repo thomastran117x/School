@@ -26,7 +26,7 @@ use super::{
 use crate::{
     error::{AppError, FieldError},
     extract::ValidatedJson,
-    middleware::rate_limit::{RateLimiter, limiter::Decision},
+    middleware::rate_limit::{RateLimiter, limiter::Decision, policy::Policy},
     state::AppState,
 };
 
@@ -73,7 +73,7 @@ pub(super) async fn resend_verification(
     ValidatedJson(request): ValidatedJson<EmailRequest>,
 ) -> Result<Response, AppError> {
     let email = EmailAddress::parse(&request.email).map_err(|_| invalid_email())?;
-    limit_account(&state.rate_limiter, email.normalized()).await?;
+    limit_email(&state.rate_limiter, email.normalized()).await?;
     state.recovery.resend_verification(&email).await?;
     Ok(accepted())
 }
@@ -86,7 +86,7 @@ pub(super) async fn forgot_password(
     ValidatedJson(request): ValidatedJson<EmailRequest>,
 ) -> Result<Response, AppError> {
     let email = EmailAddress::parse(&request.email).map_err(|_| invalid_email())?;
-    limit_account(&state.rate_limiter, email.normalized()).await?;
+    limit_email(&state.rate_limiter, email.normalized()).await?;
     state.recovery.forgot_password(&email).await?;
     Ok(accepted())
 }
@@ -255,10 +255,18 @@ fn rejected(secure: bool) -> Response {
 
 /// Consumes one token of the per-account authentication policy.
 async fn limit_account(limiter: &RateLimiter, account: &str) -> Result<(), AppError> {
-    match limiter
-        .check_account(&limiter.policies().auth_account, account)
-        .await
-    {
+    check(limiter, limiter.policies().auth_account, account).await
+}
+
+/// Consumes one token of the per-address email policy, for requests that send
+/// mail.
+async fn limit_email(limiter: &RateLimiter, address: &str) -> Result<(), AppError> {
+    check(limiter, limiter.policies().auth_email, address).await
+}
+
+/// Consumes one token of `policy` for `subject`.
+async fn check(limiter: &RateLimiter, policy: Policy, subject: &str) -> Result<(), AppError> {
+    match limiter.check_account(&policy, subject).await {
         Decision::Allowed => Ok(()),
         Decision::Limited { retry_after } => Err(AppError::TooManyRequests { retry_after }),
         Decision::Unavailable { retry_after } => Err(AppError::ServiceUnavailable { retry_after }),

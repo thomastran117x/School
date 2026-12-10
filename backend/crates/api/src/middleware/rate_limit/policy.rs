@@ -47,6 +47,15 @@ pub struct Policies {
     /// Applied per account (for example normalised email) on authentication
     /// attempts. Always fails closed.
     pub auth_account: Policy,
+    /// Applied to the cookie routes (refresh, logout), keyed by client IP.
+    /// Always fails closed.
+    pub auth_refresh: Policy,
+    /// Applied to the email-link routes (verify, resend, forgot, reset), keyed by
+    /// client IP. Always fails closed.
+    pub auth_recovery_ip: Policy,
+    /// Applied per normalised address to requests that send email (resend,
+    /// forgot), so one inbox cannot be flooded. Always fails closed.
+    pub auth_email: Policy,
 }
 
 impl Policies {
@@ -57,6 +66,13 @@ impl Policies {
             general_ip: Policy::new("general_ip", &settings.general_ip, FailureMode::Open),
             auth_ip: Policy::new("auth_ip", &settings.auth_ip, FailureMode::Closed),
             auth_account: Policy::new("auth_account", &settings.auth_account, FailureMode::Closed),
+            auth_refresh: Policy::new("auth_refresh", &settings.auth_refresh, FailureMode::Closed),
+            auth_recovery_ip: Policy::new(
+                "auth_recovery_ip",
+                &settings.auth_recovery_ip,
+                FailureMode::Closed,
+            ),
+            auth_email: Policy::new("auth_email", &settings.auth_email, FailureMode::Closed),
         }
     }
 }
