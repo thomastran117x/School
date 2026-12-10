@@ -6,6 +6,7 @@ import { Button } from "@/components/ui/button";
 import { PasswordField } from "@/components/ui/password-field";
 import { reauthenticate } from "@/lib/account/api";
 import { ApiError } from "@/lib/api/client";
+import { startOAuth } from "@/lib/auth/api";
 import { PROVIDER_NAMES } from "@/lib/auth/providers";
 import type { OAuthProvider } from "@/lib/auth/types";
 import { FormErrorAlert, commonFailure, type FormError } from "@/features/auth/form-errors";
@@ -23,8 +24,6 @@ export interface ConfirmIdentityProps {
   onConfirmed: () => void;
   /** Called before leaving for a provider, to resume the action afterwards. */
   onLeave: () => void;
-  /** Access token for the provider round trip. */
-  accessToken: string | null;
 }
 
 /**
@@ -37,7 +36,6 @@ export function ConfirmIdentity({
   linkedProviders,
   onConfirmed,
   onLeave,
-  accessToken,
 }: ConfirmIdentityProps) {
   const authed = useAuthed();
   const [password, setPassword] = useState("");
@@ -45,6 +43,19 @@ export function ConfirmIdentity({
   const [formError, setFormError] = useState<FormError | null>(null);
   const [pending, setPending] = useState(false);
   const submitting = useRef(false);
+
+  async function startReauthentication(provider: OAuthProvider): Promise<string | null> {
+    try {
+      const { authorization_url } = await authed((token) =>
+        startOAuth(provider, "reauthenticate", token),
+      );
+      return authorization_url;
+    } catch (error) {
+      // Already on the way to the sign-in page.
+      if (error instanceof SessionEnded) return null;
+      throw error;
+    }
+  }
 
   if (!hasPassword) {
     return (
@@ -56,8 +67,7 @@ export function ConfirmIdentity({
         </p>
         <ProviderButtons
           providers={linkedProviders}
-          intent="reauthenticate"
-          accessToken={accessToken}
+          start={startReauthentication}
           label={(name) => `Confirm with ${name}`}
           onStart={onLeave}
         />

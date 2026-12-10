@@ -107,6 +107,44 @@ describe("AccountSettings", () => {
     await waitFor(() => expect(router.replace).toHaveBeenCalledWith("/login?reason=expired"));
   });
 
+  it("keeps the user here when the session can't be checked, and recovers", async () => {
+    let outage = true;
+    searchParams = new URLSearchParams("oauth=reauthenticated");
+    window.sessionStorage.setItem(
+      "school.account.pending-action",
+      JSON.stringify({ kind: "delete" }),
+    );
+    const { user } = setup(withPassword, {
+      "/api/auth/refresh": () =>
+        outage ? apiError(503, "rate_limit_unavailable") : json(200, tokens),
+    });
+
+    expect(await screen.findByRole("alert")).toBeInTheDocument();
+    expect(router.replace).not.toHaveBeenCalled();
+
+    outage = false;
+    await user.click(screen.getByRole("button", { name: "Try again" }));
+    expect(await screen.findByRole("heading", { name: "Profile" })).toBeInTheDocument();
+    expect(await screen.findByRole("button", { name: "Delete my account" })).toBeInTheDocument();
+    expect(router.replace).not.toHaveBeenCalled();
+  });
+
+  it("does not treat an outage while renewing the token as a sign-out", async () => {
+    let expired = false;
+    const { user } = setup(withPassword, {
+      "/api/auth/refresh": () =>
+        expired ? Promise.reject(new TypeError("network")) : json(200, tokens),
+      "/api/users/me": (init) =>
+        init.method === "PATCH" ? apiError(401, "unauthorized") : json(200, profile),
+    });
+    const save = await screen.findByRole("button", { name: "Save profile" });
+    expired = true;
+    await user.click(save);
+
+    expect(await screen.findByRole("alert")).toBeInTheDocument();
+    expect(router.replace).not.toHaveBeenCalled();
+  });
+
   it("saves the trimmed name and confirms only after the server answers", async () => {
     const { api, user } = setup(withPassword);
     const name = await screen.findByLabelText("Name");
@@ -225,6 +263,51 @@ describe("AccountSettings", () => {
     expect(window.sessionStorage.getItem("school.account.pending-action")).toBe(
       JSON.stringify({ kind: "delete" }),
     );
+  });
+
+  it("renews an expired token before a provider confirmation", async () => {
+    const assign = vi.spyOn(navigation, "assign").mockImplementation(() => {});
+    let refreshes = 0;
+    const { api, user } = setup(googleOnly, {
+      "/api/auth/refresh": () =>
+        json(200, { ...tokens, access_token: `token-${(refreshes += 1)}` }),
+      "/api/auth/oauth/google/start": (init) =>
+        (init.headers as Record<string, string>).Authorization === "Bearer token-2"
+          ? json(200, { authorization_url: "https://idp/x" })
+          : apiError(401, "unauthorized"),
+    });
+
+    await user.click(await screen.findByRole("button", { name: "Delete account…" }));
+    await user.click(
+      within(screen.getByRole("dialog")).getByRole("button", { name: "Confirm with Google" }),
+    );
+
+    await waitFor(() => expect(assign).toHaveBeenCalledWith("https://idp/x"));
+    expect(api.callsTo("/api/auth/oauth/google/start")).toHaveLength(2);
+  });
+
+  it("goes to sign-in when a provider confirmation finds the session ended", async () => {
+    const assign = vi.spyOn(navigation, "assign").mockImplementation(() => {});
+    let ended = false;
+    const { user } = setup(googleOnly, {
+      "/api/auth/refresh": () => (ended ? apiError(401, "unauthorized") : json(200, tokens)),
+      "/api/auth/oauth/google/start": () => apiError(401, "unauthorized"),
+    });
+    await user.click(await screen.findByRole("button", { name: "Delete account…" }));
+    ended = true;
+    await user.click(
+      within(screen.getByRole("dialog")).getByRole("button", { name: "Confirm with Google" }),
+    );
+
+    await waitFor(() => expect(router.replace).toHaveBeenCalledWith("/login?reason=expired"));
+    expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+    expect(assign).not.toHaveBeenCalled();
+  });
+
+  it("explains a provider sign-in that wasn't fresh", async () => {
+    searchParams = new URLSearchParams("oauth=fresh_login_required");
+    setup(googleOnly);
+    expect(await screen.findByRole("alert")).toHaveTextContent("Sign out of Google or Microsoft");
   });
 
   it("opens the deletion confirmation after returning from the provider", async () => {

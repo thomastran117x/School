@@ -87,6 +87,12 @@ function oauthNotice(result: string | null): { tone: "success" | "error"; title:
         tone: "error",
         title: "That isn't the account linked to you. Confirm with a sign-in method already linked.",
       };
+    case "fresh_login_required":
+      return {
+        tone: "error",
+        title:
+          "We couldn't confirm that you just signed in. Sign out of Google or Microsoft, then confirm again.",
+      };
     default:
       return null;
   }
@@ -113,7 +119,7 @@ function actionFailure(error: unknown): FormError {
 export function AccountSettings() {
   const router = useRouter();
   const searchParams = useSearchParams();
-  const { status, restore, forget, updateUser, user, getAccessToken } = useSession();
+  const { status, restore, forget, updateUser, user } = useSession();
   const authed = useAuthed();
 
   const [profile, setProfile] = useState<Profile | null>(null);
@@ -127,7 +133,15 @@ export function AccountSettings() {
   const [acknowledged, setAcknowledged] = useState(false);
   const loaded = useRef(false);
 
-  const load = useCallback(async () => {
+  /** Shows why the account could not be loaded, with a way to try again. */
+  const failLoad = useCallback((error: unknown) => {
+    setLoadError(
+      commonFailure(error) ?? { title: "We couldn't load your account.", detail: "Try again." },
+    );
+  }, []);
+
+  /** Loads the account; resolves to whether it is now shown. */
+  const load = useCallback(async (): Promise<boolean> => {
     try {
       const [nextProfile, nextMethods] = await Promise.all([
         authed(getProfile),
@@ -136,13 +150,12 @@ export function AccountSettings() {
       setProfile(nextProfile);
       setMethods(nextMethods);
       setLoadError(null);
+      return true;
     } catch (error) {
-      if (error instanceof SessionEnded) return;
-      setLoadError(
-        commonFailure(error) ?? { title: "We couldn't load your account.", detail: "Try again." },
-      );
+      if (!(error instanceof SessionEnded)) failLoad(error);
+      return false;
     }
-  }, [authed]);
+  }, [authed, failLoad]);
 
   const closeAction = useCallback(() => {
     setAction(null);
@@ -192,24 +205,33 @@ export function AccountSettings() {
     [authed, closeAction, load],
   );
 
-  // Resume the session, load the account, and pick up a pending action after a
-  // provider reauthentication.
-  useEffect(() => {
-    if (loaded.current) return;
-    loaded.current = true;
-    (async () => {
-      const signedIn = status === "authenticated" || (await restore().catch(() => null));
-      if (!signedIn) {
+  /**
+   * Resumes the session, loads the account, and picks up a pending action after a
+   * provider reauthentication. Only a refused refresh means signed out; an outage
+   * keeps the user here to try again.
+   */
+  const open = useCallback(async () => {
+    try {
+      if (status !== "authenticated" && !(await restore())) {
         router.replace("/login?reason=expired");
         return;
       }
-      await load();
-      if (searchParams.get("oauth") === "reauthenticated") {
-        const pending = takePending();
-        if (pending) await perform(pending);
-      }
-    })();
-  }, [load, perform, restore, router, searchParams, status]);
+    } catch (error) {
+      failLoad(error);
+      return;
+    }
+    if (!(await load())) return;
+    if (searchParams.get("oauth") === "reauthenticated") {
+      const pending = takePending();
+      if (pending) await perform(pending);
+    }
+  }, [failLoad, load, perform, restore, router, searchParams, status]);
+
+  useEffect(() => {
+    if (loaded.current) return;
+    loaded.current = true;
+    void open();
+  }, [open]);
 
   async function confirmDeletion() {
     if (actionPending || !acknowledged) return;
@@ -234,7 +256,14 @@ export function AccountSettings() {
     return (
       <div className="flex flex-col gap-4">
         <FormErrorAlert error={loadError} />
-        <Button variant="secondary" className="w-fit" onClick={() => load()}>
+        <Button
+          variant="secondary"
+          className="w-fit"
+          onClick={() => {
+            setLoadError(null);
+            void open();
+          }}
+        >
           Try again
         </Button>
       </div>
@@ -374,7 +403,6 @@ export function AccountSettings() {
           <ConfirmIdentity
             hasPassword={methods.password}
             linkedProviders={linked}
-            accessToken={getAccessToken()}
             onConfirmed={() => perform(action)}
             onLeave={() => savePending(action)}
           />

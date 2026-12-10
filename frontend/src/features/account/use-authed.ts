@@ -18,7 +18,9 @@ export class SessionEnded extends Error {
  * Runs an authenticated API call with the in-memory access token.
  *
  * A `401 unauthorized` gets one silent refresh and one retry; if the session cannot be
- * restored, the user is sent to sign in and {@link SessionEnded} is thrown.
+ * restored, the user is sent to sign in and {@link SessionEnded} is thrown. When the
+ * refresh fails because of an outage the session may still be valid, so that error is
+ * thrown instead and the user stays on the page.
  */
 export function useAuthed() {
   const router = useRouter();
@@ -44,7 +46,7 @@ export function useAuthed() {
         if (!(error instanceof ApiError) || error.status !== 401 || error.code !== "unauthorized") {
           throw error;
         }
-        if (!(await restore().catch(() => null))) throw ended();
+        if (!(await restore())) throw ended();
         const renewed = getAccessToken();
         if (!renewed) throw ended();
         return call(renewed);
