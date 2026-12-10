@@ -21,11 +21,12 @@ use crate::{
     config::Settings,
     features::{
         auth::{
-            access_token::AccessTokenService, identity::IdentityStore,
-            refresh_store::RefreshSessionStore, service::AuthService,
+            access_token::AccessTokenService, refresh_store::RefreshSessionStore,
+            service::AuthService,
         },
         courses::cache::CourseCache,
         health::HealthService,
+        users::service::UserService,
     },
     infrastructure::{DatabaseClient, RedisClient},
     metrics::Metrics,
@@ -55,8 +56,8 @@ pub struct AppState {
     pub(crate) access_tokens: Arc<AccessTokenService>,
     /// Authentication use cases (signup, login, refresh, logout).
     pub(crate) auth: Arc<dyn AuthService>,
-    /// Account lookups for profile reads and account-state checks.
-    pub(crate) identities: Arc<dyn IdentityStore>,
+    /// User use cases (current profile).
+    pub(crate) users: Arc<dyn UserService>,
     /// Fail-open Redis cache for course catalogue reads.
     #[allow(dead_code)] // Consumed by the course catalogue service.
     pub(crate) course_cache: Arc<CourseCache>,
@@ -86,8 +87,8 @@ pub(crate) struct AppStateParts {
     pub(crate) access_tokens: Arc<AccessTokenService>,
     /// Authentication service implementation.
     pub(crate) auth: Arc<dyn AuthService>,
-    /// Identity store implementation.
-    pub(crate) identities: Arc<dyn IdentityStore>,
+    /// User service implementation.
+    pub(crate) users: Arc<dyn UserService>,
     /// Course catalogue cache.
     pub(crate) course_cache: Arc<CourseCache>,
     /// Prometheus metrics recorder.
@@ -108,7 +109,7 @@ impl AppState {
             refresh_sessions: parts.refresh_sessions,
             access_tokens: parts.access_tokens,
             auth: parts.auth,
-            identities: parts.identities,
+            users: parts.users,
             course_cache: parts.course_cache,
             metrics: parts.metrics,
             rate_limiter: parts.rate_limiter,
@@ -134,9 +135,9 @@ impl FromRef<AppState> for Arc<Settings> {
     }
 }
 
-impl FromRef<AppState> for Arc<dyn IdentityStore> {
+impl FromRef<AppState> for Arc<dyn UserService> {
     fn from_ref(state: &AppState) -> Self {
-        Arc::clone(&state.identities)
+        Arc::clone(&state.users)
     }
 }
 
@@ -170,6 +171,7 @@ pub(crate) mod test_support {
             },
             courses::cache::CourseCache,
             health::{DependencyState, DependencyStatuses, HealthService, ReadinessReport},
+            users::service::DefaultUserService,
         },
         infrastructure::{DatabaseClient, RedisClient},
         metrics::Metrics,
@@ -230,6 +232,7 @@ pub(crate) mod test_support {
             refresh_sessions.clone(),
             access_tokens.clone(),
         ));
+        let users = Arc::new(DefaultUserService::new(identities));
         let metrics = Metrics::new().expect("fixed metric buckets are valid");
         // Effectively unlimited so unrelated router tests are never throttled.
         let rate_limiter = RateLimiter::new(
@@ -249,7 +252,7 @@ pub(crate) mod test_support {
             refresh_sessions,
             access_tokens,
             auth,
-            identities,
+            users,
             course_cache,
             metrics,
             rate_limiter,
