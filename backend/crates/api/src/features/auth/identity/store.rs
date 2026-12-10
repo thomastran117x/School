@@ -80,6 +80,9 @@ pub struct UserAccount {
     pub email_verified: bool,
     /// Creation time (UTC).
     pub created_at: DateTime,
+    /// Version that new refresh sessions are bound to. Replacing the password
+    /// increments it, which ends every session opened before.
+    pub session_version: u32,
 }
 
 impl UserAccount {
@@ -106,6 +109,7 @@ impl From<user::Model> for UserAccount {
             status: model.account_status,
             email_verified: model.email_verified_at.is_some(),
             created_at: model.created_at,
+            session_version: model.session_version,
         }
     }
 }
@@ -195,7 +199,8 @@ pub trait IdentityStore: Send + Sync {
 
     /// Replaces the password of a live account that has a local credential.
     ///
-    /// Updates `password_changed_at`. An `UNVERIFIED` account also becomes
+    /// Updates `password_changed_at` and increments the account's session version,
+    /// which outdates every refresh session. An `UNVERIFIED` account also becomes
     /// `ACTIVE`, because the reset link proved control of the address. Returns
     /// `false`, writing nothing, when the account is missing, closed or has no
     /// password credential.
@@ -426,8 +431,9 @@ where
         .await
 }
 
-/// Replaces a live account's password hash in one transaction, locking the user
-/// row so a concurrent status change cannot interleave.
+/// Replaces a live account's password hash and increments its session version in
+/// one transaction, locking the user row so a concurrent status change cannot
+/// interleave.
 ///
 /// # Errors
 ///
@@ -470,6 +476,16 @@ where
         txn.rollback().await?;
         return Ok(false);
     }
+    // Committed with the new hash, so a sign-in reads either both old values or
+    // both new ones.
+    user::Entity::update_many()
+        .col_expr(
+            user::Column::SessionVersion,
+            Expr::col(user::Column::SessionVersion).add(1),
+        )
+        .filter(user::Column::Id.eq(id))
+        .exec(&txn)
+        .await?;
     if account.account_status == AccountStatus::Unverified {
         verify_unverified(&txn, id).await?;
     }
@@ -781,6 +797,8 @@ mod tests {
             let store = MySqlIdentityStore::new(client.clone());
             let id = create(&store).await;
             let before = credential(&client, id).await;
+            let opened = store.find_user(id).await.unwrap().unwrap();
+            assert_eq!(opened.session_version, 0);
 
             let replacement = PasswordHash::new(OTHER_HASH.to_owned()).unwrap();
             assert!(store.replace_password(id, replacement).await.unwrap());
@@ -790,6 +808,7 @@ mod tests {
             assert!(after.password_changed_at > before.password_changed_at);
             let account = store.find_user(id).await.unwrap().unwrap();
             assert_eq!(account.status, AccountStatus::Active);
+            assert_eq!(account.session_version, 1, "older sessions are outdated");
 
             assert!(
                 !store
