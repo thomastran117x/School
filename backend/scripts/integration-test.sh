@@ -31,6 +31,9 @@ export JWT_SIGNING_KEY_ID="integration-test"
 JWT_SIGNING_KEY="$(openssl genpkey -algorithm ed25519 -outform DER | base64 | tr -d '\n\r')"
 export JWT_SIGNING_KEY
 export RUST_LOG="backend_api=info"
+# The auth flow below signs in several times; keep its own calls under the limits.
+export RATE_LIMIT_AUTH_IP_CAPACITY="60"
+export RATE_LIMIT_AUTH_ACCOUNT_CAPACITY="30"
 
 TEST_TMP_DIR="$(mktemp -d)"
 API_LOG="${TEST_TMP_DIR}/backend-api.log"
@@ -92,6 +95,27 @@ post_json() {
         --data "${body}" \
         "$@" \
         "http://127.0.0.1:${APP_PORT}${path}" || true
+}
+
+# Signs in as $signup_email. Sets ACCESS_TOKEN and REFRESH_COOKIE.
+sign_in() {
+    expect_status "$(post_json /api/auth/login "${login_body}" \
+        --dump-header "${TEST_TMP_DIR}/login-headers")" "200" "a valid login"
+    ACCESS_TOKEN="$(sed -n 's/.*"access_token":"\([^"]*\)".*/\1/p' "${RESPONSE_BODY}")"
+    REFRESH_COOKIE="$(cookie_from "${TEST_TMP_DIR}/login-headers")"
+}
+
+# Prints the `school_refresh=<token>` pair from a dumped header file.
+cookie_from() {
+    sed -n 's/^[Ss]et-[Cc]ookie: \(school_refresh=[^;]*\).*/\1/p' "$1" | tr -d '\r'
+}
+
+# POSTs to a cookie-authorized auth route with the CSRF header.
+cookie_post() {
+    local path=$1
+    local cookie=$2
+    shift 2
+    post_json "${path}" '' --cookie "${cookie}" --header 'X-CSRF-Protection: 1' "$@"
 }
 
 # Fails the run unless `actual` equals `expected`.
@@ -165,7 +189,7 @@ cargo test --locked -p backend-api --bin backend-api \
     features::auth::identity::store::tests::integration:: \
     -- --ignored
 
-echo "Checking that logout revokes the login's refresh session in Redis."
+echo "Checking logout, refresh rotation, replay, concurrency, and logout-all in Redis."
 cargo test --locked -p backend-api --bin backend-api \
     features::auth::service::tests::integration:: \
     -- --ignored
@@ -233,9 +257,9 @@ admin_body="{\"email\":\"admin-${signup_email}\",\"password\":\"integration pass
 expect_status "$(post_json /api/auth/signup "${admin_body}")" "422" "a signup requesting ADMIN"
 grep -q '"unknown_field"' "${RESPONSE_BODY}"
 
-echo "Verifying login, the current-user profile, and logout."
+echo "Verifying login, the current-user profile, and enumeration-safe failures."
 login_body="{\"email\":\"${signup_email^^}\",\"password\":\"integration password\"}"
-expect_status "$(post_json /api/auth/login "${login_body}" --dump-header "${TEST_TMP_DIR}/login-headers")" "200" "a valid login"
+sign_in
 grep -q '"token_type":"Bearer"' "${RESPONSE_BODY}"
 grep -q '"role":"STUDENT"' "${RESPONSE_BODY}"
 grep -q '"email_verified":false' "${RESPONSE_BODY}"
@@ -245,11 +269,9 @@ if grep -q 'school_refresh' "${RESPONSE_BODY}"; then
 fi
 grep -qi '^set-cookie: school_refresh=[A-Za-z0-9_-]\{43\};.*HttpOnly' "${TEST_TMP_DIR}/login-headers"
 grep -qi '^set-cookie: .*SameSite=Strict' "${TEST_TMP_DIR}/login-headers"
-access_token="$(sed -n 's/.*"access_token":"\([^"]*\)".*/\1/p' "${RESPONSE_BODY}")"
-refresh_cookie="$(sed -n 's/^[Ss]et-[Cc]ookie: \(school_refresh=[^;]*\).*/\1/p' "${TEST_TMP_DIR}/login-headers" | tr -d '\r')"
 
 me_status="$(curl --silent --output "${RESPONSE_BODY}" --write-out '%{http_code}' \
-    --header "Authorization: Bearer ${access_token}" \
+    --header "Authorization: Bearer ${ACCESS_TOKEN}" \
     "http://127.0.0.1:${APP_PORT}/api/users/me" || true)"
 expect_status "${me_status}" "200" "the current-user profile"
 grep -q "\"email\":\"${signup_email}\"" "${RESPONSE_BODY}"
@@ -264,10 +286,38 @@ expect_status "$(post_json /api/auth/login "${unknown_body}")" "401" "an unknown
 diff <(sed 's/"request_id":"[^"]*"//' "${TEST_TMP_DIR}/wrong-password.json") \
     <(sed 's/"request_id":"[^"]*"//' "${RESPONSE_BODY}")
 
-expect_status "$(post_json /api/auth/logout '' --cookie "${refresh_cookie}")" "403" "a logout without the CSRF header"
-expect_status "$(post_json /api/auth/logout '' --cookie "${refresh_cookie}" \
-    --header 'X-CSRF-Protection: 1' --dump-header "${TEST_TMP_DIR}/logout-headers")" "204" "a logout"
+echo "Verifying refresh rotation, replay detection, and family revocation."
+first_cookie="${REFRESH_COOKIE}"
+expect_status "$(post_json /api/auth/refresh '' --cookie "${first_cookie}")" "403" "a refresh without the CSRF header"
+expect_status "$(cookie_post /api/auth/refresh "${first_cookie}" \
+    --dump-header "${TEST_TMP_DIR}/refresh-headers")" "200" "a refresh"
+grep -q '"access_token":"' "${RESPONSE_BODY}"
+second_cookie="$(cookie_from "${TEST_TMP_DIR}/refresh-headers")"
+if [[ -z "${second_cookie}" || "${second_cookie}" == "${first_cookie}" ]]; then
+    echo "Refresh must rotate the refresh cookie." >&2
+    exit 1
+fi
+expect_status "$(cookie_post /api/auth/refresh "${first_cookie}" \
+    --dump-header "${TEST_TMP_DIR}/replay-headers")" "401" "a replayed refresh token"
+grep -qi '^set-cookie: school_refresh=;.*Max-Age=0' "${TEST_TMP_DIR}/replay-headers"
+expect_status "$(cookie_post /api/auth/refresh "${second_cookie}")" "401" "the successor after a replay"
+
+echo "Verifying logout revokes the session and clears the cookie."
+sign_in
+expect_status "$(post_json /api/auth/logout '' --cookie "${REFRESH_COOKIE}")" "403" "a logout without the CSRF header"
+expect_status "$(cookie_post /api/auth/logout "${REFRESH_COOKIE}" \
+    --dump-header "${TEST_TMP_DIR}/logout-headers")" "204" "a logout"
 grep -qi '^set-cookie: school_refresh=;.*Max-Age=0' "${TEST_TMP_DIR}/logout-headers"
+expect_status "$(cookie_post /api/auth/refresh "${REFRESH_COOKIE}")" "401" "a refresh after logout"
+
+echo "Verifying logout-all revokes every session."
+sign_in
+phone_cookie="${REFRESH_COOKIE}"
+sign_in
+expect_status "$(post_json /api/auth/logout-all '' \
+    --header "Authorization: Bearer ${ACCESS_TOKEN}")" "204" "logout-all"
+expect_status "$(cookie_post /api/auth/refresh "${phone_cookie}")" "401" "another session after logout-all"
+expect_status "$(cookie_post /api/auth/refresh "${REFRESH_COOKIE}")" "401" "this session after logout-all"
 
 echo "Verifying the general per-IP limit returns 429 with Retry-After."
 rate_limited=0
@@ -299,6 +349,16 @@ grep -q '"opensearch":"up"' "${RESPONSE_BODY}"
 scrape_metrics
 grep -q 'dependency_up{dependency="redis"} 0' "${RESPONSE_BODY}"
 grep -q 'dependency_probe_failures_total{dependency="redis"}' "${RESPONSE_BODY}"
+
+echo "Verifying refresh fails closed while Redis is down."
+# A well-formed but unknown token, so the store must ask Redis.
+expect_status "$(cookie_post /api/auth/refresh "school_refresh=$(printf 'A%.0s' {1..43})" \
+    --dump-header "${TEST_TMP_DIR}/outage-headers")" "503" "a refresh during a Redis outage"
+grep -q '"service_unavailable"' "${RESPONSE_BODY}"
+if grep -qi '^set-cookie:' "${TEST_TMP_DIR}/outage-headers"; then
+    echo "A refresh during an outage must leave the cookie untouched." >&2
+    exit 1
+fi
 
 echo "Verifying general traffic degrades to the local limiter while Redis is down."
 if [[ "$(request_status "http://127.0.0.1:${APP_PORT}/rate-limit-probe")" != "404" ]]; then

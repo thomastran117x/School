@@ -7,6 +7,7 @@
 use std::sync::Arc;
 
 use async_trait::async_trait;
+use sea_orm::prelude::Uuid;
 use thiserror::Error;
 
 use super::{
@@ -16,7 +17,7 @@ use super::{
         SignupOutcome, UserAccount,
     },
     password::{PasswordError, PasswordHashing},
-    refresh_store::{IssuedSession, RefreshSessionStore, RefreshStoreError},
+    refresh_store::{IssuedSession, RefreshSessionStore, RefreshStoreError, RotationOutcome},
 };
 use crate::error::AppError;
 
@@ -61,6 +62,25 @@ pub enum AuthError {
     Unavailable,
     /// An unexpected internal failure such as a hashing or signing error.
     #[error("internal authentication failure")]
+    Internal,
+}
+
+/// Failures of [`AuthService::refresh`].
+///
+/// Refresh needs more outcomes than [`AuthError`]: the handler must know
+/// whether to clear the cookie, keep it, or replace it.
+#[derive(Debug)]
+pub enum RefreshError {
+    /// The token is unknown, expired, revoked or replayed, or the account may
+    /// no longer sign in. The client must sign in again; clear the cookie.
+    Rejected,
+    /// Redis could not be asked before anything changed; keep the cookie.
+    Unavailable,
+    /// The token was rotated, but MySQL could not confirm the account. The
+    /// successor must still reach the client, or the session would be lost:
+    /// set it as the cookie and answer 503 so the client retries.
+    AccountUnavailable(IssuedSession),
+    /// An unexpected internal failure.
     Internal,
 }
 
@@ -120,6 +140,18 @@ pub trait AuthService: Send + Sync {
     /// Revokes the session family of `refresh_token`. Unknown, malformed and
     /// already revoked tokens succeed, so logout is idempotent.
     async fn logout(&self, refresh_token: &str) -> Result<(), AuthError>;
+
+    /// Rotates `refresh_token` and issues a new access token for the account's
+    /// current role.
+    ///
+    /// Rotation is a single atomic Redis script, so concurrent use of one token
+    /// yields at most one successor. Presenting an already rotated token revokes
+    /// its whole family. An account that may no longer sign in loses every
+    /// session.
+    async fn refresh(&self, refresh_token: &str) -> Result<Session, RefreshError>;
+
+    /// Revokes every refresh session of `user_id`.
+    async fn logout_all(&self, user_id: Uuid) -> Result<(), AuthError>;
 }
 
 /// [`AuthService`] over MySQL identities, Argon2id, Redis sessions and JWTs.
@@ -204,6 +236,65 @@ impl AuthService for DefaultAuthService {
 
     async fn logout(&self, refresh_token: &str) -> Result<(), AuthError> {
         self.sessions.revoke_session(refresh_token).await?;
+        Ok(())
+    }
+
+    async fn refresh(&self, refresh_token: &str) -> Result<Session, RefreshError> {
+        let outcome = self
+            .sessions
+            .rotate(refresh_token)
+            .await
+            .map_err(|error| match error {
+                RefreshStoreError::Unavailable => RefreshError::Unavailable,
+                RefreshStoreError::InvalidIdentifier => RefreshError::Internal,
+            })?;
+        let successor = match outcome {
+            RotationOutcome::Rotated(successor) => successor,
+            RotationOutcome::ReplayDetected => {
+                // The store has already revoked the family and logged a warning.
+                return Err(RefreshError::Rejected);
+            }
+            RotationOutcome::Revoked | RotationOutcome::Invalid => {
+                tracing::debug!(reason = "unusable_token", "refresh rejected");
+                return Err(RefreshError::Rejected);
+            }
+        };
+
+        let Ok(user_id) = Uuid::parse_str(&successor.user_id) else {
+            tracing::error!("refresh session holds a user id that is not a UUID");
+            let _ = self.sessions.revoke_session(&successor.token).await;
+            return Err(RefreshError::Rejected);
+        };
+        let account = match self.identities.find_user(user_id).await {
+            Ok(account) => account,
+            Err(IdentityStoreError::Unavailable) => {
+                return Err(RefreshError::AccountUnavailable(successor));
+            }
+        };
+        let Some(account) = account.filter(UserAccount::can_sign_in) else {
+            // Disabled, deleted or gone since the session began: end every
+            // session, not just this one.
+            if self.sessions.revoke_all(&successor.user_id).await.is_err() {
+                tracing::warn!(%user_id, "could not revoke the sessions of a closed account");
+            }
+            tracing::info!(%user_id, "refresh refused for an account that may not sign in");
+            return Err(RefreshError::Rejected);
+        };
+
+        let access_token = self.tokens.issue(account.id, account.role).map_err(|_| {
+            tracing::error!("access token signing failed");
+            RefreshError::Internal
+        })?;
+        Ok(Session {
+            access_token,
+            refresh_token: successor,
+            account,
+        })
+    }
+
+    async fn logout_all(&self, user_id: Uuid) -> Result<(), AuthError> {
+        self.sessions.revoke_all(&user_id.to_string()).await?;
+        tracing::info!(%user_id, "all sessions revoked");
         Ok(())
     }
 }
@@ -330,6 +421,10 @@ pub(crate) mod tests {
         pub issued: Mutex<Vec<String>>,
         /// Tokens passed to `revoke_session`.
         pub revoked: Mutex<Vec<String>>,
+        /// User ids passed to `revoke_all`.
+        pub revoked_users: Mutex<Vec<String>>,
+        /// What `rotate` returns; `Invalid` when unset.
+        pub rotation: Mutex<Option<RotationOutcome>>,
         /// When set, every call fails as unavailable.
         pub unavailable: bool,
     }
@@ -350,7 +445,15 @@ pub(crate) mod tests {
         }
 
         async fn rotate(&self, _token: &str) -> Result<RotationOutcome, RefreshStoreError> {
-            Ok(RotationOutcome::Invalid)
+            if self.unavailable {
+                return Err(RefreshStoreError::Unavailable);
+            }
+            Ok(self
+                .rotation
+                .lock()
+                .unwrap()
+                .clone()
+                .unwrap_or(RotationOutcome::Invalid))
         }
 
         async fn revoke_session(&self, token: &str) -> Result<(), RefreshStoreError> {
@@ -361,7 +464,11 @@ pub(crate) mod tests {
             Ok(())
         }
 
-        async fn revoke_all(&self, _user_id: &str) -> Result<(), RefreshStoreError> {
+        async fn revoke_all(&self, user_id: &str) -> Result<(), RefreshStoreError> {
+            if self.unavailable {
+                return Err(RefreshStoreError::Unavailable);
+            }
+            self.revoked_users.lock().unwrap().push(user_id.to_owned());
             Ok(())
         }
     }
@@ -543,6 +650,143 @@ pub(crate) mod tests {
         assert_eq!(f.service.logout("token").await, Err(AuthError::Unavailable));
     }
 
+    fn successor(user_id: &str) -> IssuedSession {
+        IssuedSession {
+            token: "successor-token".to_owned(),
+            family_id: "family".to_owned(),
+            user_id: user_id.to_owned(),
+            expires_in: Duration::from_secs(600),
+        }
+    }
+
+    /// A fixture whose next rotation succeeds for an account in `status`.
+    fn rotating(status: AccountStatus, role: Role) -> (Fixture, Uuid) {
+        let f = fixture(FakeIdentityStore::default(), FakeSessions::default());
+        let id = f.identities.insert("ada@example.com", status, role, None);
+        *f.sessions.rotation.lock().unwrap() =
+            Some(RotationOutcome::Rotated(successor(&id.to_string())));
+        (f, id)
+    }
+
+    #[tokio::test]
+    async fn refresh_returns_the_successor_and_a_token_for_the_current_role() {
+        // The account was promoted after its session began.
+        let (f, id) = rotating(AccountStatus::Active, Role::Admin);
+
+        let session = f.service.refresh("old-token").await.unwrap();
+
+        assert_eq!(session.refresh_token.token, "successor-token");
+        assert_eq!(session.account.id, id);
+        let tokens = AccessTokenService::new(&Settings::for_tests().jwt);
+        let principal = tokens.verify(&session.access_token.token).unwrap();
+        assert_eq!(principal.user_id(), id);
+        assert_eq!(principal.role(), Role::Admin);
+    }
+
+    #[tokio::test]
+    async fn closed_accounts_lose_every_session_on_refresh() {
+        for status in [
+            AccountStatus::Disabled,
+            AccountStatus::PendingDeletion,
+            AccountStatus::Deleted,
+        ] {
+            let (f, id) = rotating(status, Role::Student);
+            assert!(
+                matches!(f.service.refresh("old").await, Err(RefreshError::Rejected)),
+                "{status:?}"
+            );
+            assert_eq!(*f.sessions.revoked_users.lock().unwrap(), [id.to_string()]);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_session_for_a_vanished_user_is_rejected() {
+        let f = fixture(FakeIdentityStore::default(), FakeSessions::default());
+        let ghost = Uuid::now_v7().to_string();
+        *f.sessions.rotation.lock().unwrap() = Some(RotationOutcome::Rotated(successor(&ghost)));
+        assert!(matches!(
+            f.service.refresh("old").await,
+            Err(RefreshError::Rejected)
+        ));
+        assert_eq!(*f.sessions.revoked_users.lock().unwrap(), [ghost]);
+    }
+
+    #[tokio::test]
+    async fn unusable_tokens_are_rejected_without_touching_mysql() {
+        for outcome in [
+            RotationOutcome::ReplayDetected,
+            RotationOutcome::Revoked,
+            RotationOutcome::Invalid,
+        ] {
+            let f = fixture(
+                FakeIdentityStore {
+                    unavailable: true,
+                    ..FakeIdentityStore::default()
+                },
+                FakeSessions::default(),
+            );
+            *f.sessions.rotation.lock().unwrap() = Some(outcome.clone());
+            assert!(
+                matches!(f.service.refresh("old").await, Err(RefreshError::Rejected)),
+                "{outcome:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn redis_outage_fails_refresh_closed_before_rotation() {
+        let f = fixture(
+            FakeIdentityStore::default(),
+            FakeSessions {
+                unavailable: true,
+                ..FakeSessions::default()
+            },
+        );
+        assert!(matches!(
+            f.service.refresh("old").await,
+            Err(RefreshError::Unavailable)
+        ));
+    }
+
+    #[tokio::test]
+    async fn mysql_outage_after_rotation_hands_back_the_successor() {
+        let f = fixture(
+            FakeIdentityStore {
+                unavailable: true,
+                ..FakeIdentityStore::default()
+            },
+            FakeSessions::default(),
+        );
+        let id = Uuid::now_v7().to_string();
+        *f.sessions.rotation.lock().unwrap() = Some(RotationOutcome::Rotated(successor(&id)));
+        match f.service.refresh("old").await {
+            Err(RefreshError::AccountUnavailable(next)) => {
+                assert_eq!(next.token, "successor-token")
+            }
+            other => panic!("expected the successor to be returned, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn logout_all_revokes_every_session_of_the_user() {
+        let f = fixture(FakeIdentityStore::default(), FakeSessions::default());
+        let id = Uuid::now_v7();
+        assert_eq!(f.service.logout_all(id).await, Ok(()));
+        assert_eq!(*f.sessions.revoked_users.lock().unwrap(), [id.to_string()]);
+
+        let down = fixture(
+            FakeIdentityStore::default(),
+            FakeSessions {
+                unavailable: true,
+                ..FakeSessions::default()
+            },
+        );
+        assert_eq!(
+            down.service.logout_all(id).await,
+            Err(AuthError::Unavailable)
+        );
+    }
+
     #[derive(Clone, Default)]
     struct LogBuffer(Arc<Mutex<Vec<u8>>>);
 
@@ -641,9 +885,9 @@ pub(crate) mod tests {
             infrastructure::RedisClient,
         };
 
-        #[tokio::test]
-        #[ignore = "requires the integration-test Redis service (REDIS_URL)"]
-        async fn logout_revokes_the_login_session_in_redis() {
+        /// A service over live Redis and an in-memory identity store holding
+        /// `ada@example.com` with [`PASSWORD`].
+        async fn live_service() -> (DefaultAuthService, Arc<RedisRefreshSessionStore>) {
             let redis = RedisClient::initialize(&RedisSettings {
                 url: env::var("REDIS_URL").expect("REDIS_URL is set by the integration script"),
                 connect_timeout: Duration::from_secs(2),
@@ -674,6 +918,13 @@ pub(crate) mod tests {
                 sessions.clone(),
                 Arc::new(AccessTokenService::new(&Settings::for_tests().jwt)),
             );
+            (service, sessions)
+        }
+
+        #[tokio::test]
+        #[ignore = "requires the integration-test Redis service (REDIS_URL)"]
+        async fn logout_revokes_the_login_session_in_redis() {
+            let (service, sessions) = live_service().await;
 
             let first = service
                 .login(login("ada@example.com", PASSWORD))
@@ -698,6 +949,78 @@ pub(crate) mod tests {
                 ),
                 "logout only ends the presented session"
             );
+        }
+
+        #[tokio::test]
+        #[ignore = "requires the integration-test Redis service (REDIS_URL)"]
+        async fn refresh_rotates_detects_replay_and_logout_all_ends_everything() {
+            let (service, _) = live_service().await;
+
+            let first = service
+                .login(login("ada@example.com", PASSWORD))
+                .await
+                .unwrap();
+            let refreshed = service.refresh(&first.refresh_token.token).await.unwrap();
+            assert_ne!(refreshed.refresh_token.token, first.refresh_token.token);
+            assert_eq!(
+                refreshed.refresh_token.family_id,
+                first.refresh_token.family_id
+            );
+
+            // Replaying the spent token revokes the family, including the successor.
+            assert!(matches!(
+                service.refresh(&first.refresh_token.token).await,
+                Err(RefreshError::Rejected)
+            ));
+            assert!(matches!(
+                service.refresh(&refreshed.refresh_token.token).await,
+                Err(RefreshError::Rejected)
+            ));
+
+            // Logout-all ends every remaining session.
+            let phone = service
+                .login(login("ada@example.com", PASSWORD))
+                .await
+                .unwrap();
+            let laptop = service
+                .login(login("ada@example.com", PASSWORD))
+                .await
+                .unwrap();
+            service.logout_all(phone.account.id).await.unwrap();
+            for token in [&phone.refresh_token.token, &laptop.refresh_token.token] {
+                assert!(matches!(
+                    service.refresh(token).await,
+                    Err(RefreshError::Rejected)
+                ));
+            }
+        }
+
+        #[tokio::test]
+        #[ignore = "requires the integration-test Redis service (REDIS_URL)"]
+        async fn concurrent_refreshes_of_one_token_have_a_single_winner() {
+            let (service, _) = live_service().await;
+            let service = Arc::new(service);
+            let first = service
+                .login(login("ada@example.com", PASSWORD))
+                .await
+                .unwrap();
+
+            let attempts: Vec<_> = (0..8)
+                .map(|_| {
+                    let service = Arc::clone(&service);
+                    let token = first.refresh_token.token.clone();
+                    tokio::spawn(async move { service.refresh(&token).await })
+                })
+                .collect();
+            let mut winners = 0;
+            for attempt in attempts {
+                match attempt.await.unwrap() {
+                    Ok(_) => winners += 1,
+                    Err(RefreshError::Rejected) => {}
+                    Err(other) => panic!("unexpected refresh failure {other:?}"),
+                }
+            }
+            assert_eq!(winners, 1, "exactly one concurrent refresh may succeed");
         }
     }
 }

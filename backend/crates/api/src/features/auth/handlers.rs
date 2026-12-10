@@ -12,11 +12,13 @@ use axum::{
 };
 
 use super::{
+    access_token::AuthenticatedPrincipal,
     cookie,
     csrf::CsrfProtected,
     identity::EmailAddress,
     models::{LoginRequest, SignupAccepted, SignupRequest, TokenResponse},
-    service::{Login, Signup},
+    refresh_store::IssuedSession,
+    service::{Login, RefreshError, Session, Signup},
 };
 use crate::{
     error::{AppError, FieldError},
@@ -66,16 +68,10 @@ pub(super) async fn login(
             password: request.password,
         })
         .await?;
-    let mut response = Json(TokenResponse::from(&session)).into_response();
-    response.headers_mut().append(
-        header::SET_COOKIE,
-        cookie::set_refresh(
-            &session.refresh_token.token,
-            session.refresh_token.expires_in,
-            state.config.auth.refresh_cookie_secure,
-        ),
-    );
-    Ok(no_store(response))
+    Ok(session_response(
+        &session,
+        state.config.auth.refresh_cookie_secure,
+    ))
 }
 
 /// `POST /api/auth/logout`: revokes the current refresh session.
@@ -97,6 +93,83 @@ pub(super) async fn logout(
         cookie::clear_refresh(state.config.auth.refresh_cookie_secure),
     );
     Ok(no_store(response))
+}
+
+/// `POST /api/auth/refresh`: rotates the refresh cookie and issues a new
+/// access token.
+///
+/// Requires the CSRF header. Outcomes:
+///
+/// - `200` with a [`TokenResponse`] and the successor cookie;
+/// - `401` and a cleared cookie when the cookie is missing, unknown, expired,
+///   revoked or replayed, or the account may no longer sign in;
+/// - `503` with the cookie untouched when Redis is down (fail closed);
+/// - `503` with the successor cookie when the token rotated but MySQL could
+///   not confirm the account, so a retry can succeed.
+pub(super) async fn refresh(
+    State(state): State<AppState>,
+    _csrf: CsrfProtected,
+    headers: HeaderMap,
+) -> Result<Response, AppError> {
+    let secure = state.config.auth.refresh_cookie_secure;
+    let Some(token) = cookie::read_refresh(&headers) else {
+        return Ok(rejected(secure));
+    };
+    match state.auth.refresh(&token).await {
+        Ok(session) => Ok(session_response(&session, secure)),
+        Err(RefreshError::Rejected) => Ok(rejected(secure)),
+        Err(RefreshError::Unavailable) => Err(AppError::DependencyUnavailable),
+        Err(RefreshError::AccountUnavailable(successor)) => Ok(with_refresh_cookie(
+            no_store(AppError::DependencyUnavailable.into_response()),
+            &successor,
+            secure,
+        )),
+        Err(RefreshError::Internal) => Err(AppError::internal("refresh failed")),
+    }
+}
+
+/// `POST /api/auth/logout-all`: revokes every session of the caller.
+///
+/// Authorized by the bearer access token (no CSRF header needed). Returns
+/// `204` and clears this browser's cookie, or `503` if Redis is down.
+pub(super) async fn logout_all(
+    State(state): State<AppState>,
+    principal: AuthenticatedPrincipal,
+) -> Result<Response, AppError> {
+    state.auth.logout_all(principal.user_id()).await?;
+    let mut response = StatusCode::NO_CONTENT.into_response();
+    response.headers_mut().append(
+        header::SET_COOKIE,
+        cookie::clear_refresh(state.config.auth.refresh_cookie_secure),
+    );
+    Ok(no_store(response))
+}
+
+/// The `200` body and cookie for a newly issued session.
+fn session_response(session: &Session, secure: bool) -> Response {
+    with_refresh_cookie(
+        no_store(Json(TokenResponse::from(session)).into_response()),
+        &session.refresh_token,
+        secure,
+    )
+}
+
+/// Adds the cookie carrying `session`'s refresh token.
+fn with_refresh_cookie(mut response: Response, session: &IssuedSession, secure: bool) -> Response {
+    response.headers_mut().append(
+        header::SET_COOKIE,
+        cookie::set_refresh(&session.token, session.expires_in, secure),
+    );
+    response
+}
+
+/// `401` that also deletes the unusable refresh cookie.
+fn rejected(secure: bool) -> Response {
+    let mut response = no_store(AppError::Unauthorized.into_response());
+    response
+        .headers_mut()
+        .append(header::SET_COOKIE, cookie::clear_refresh(secure));
+    response
 }
 
 /// Consumes one token of the per-account authentication policy.
@@ -142,6 +215,7 @@ mod tests {
         http::{Method, Request},
     };
     use http_body_util::BodyExt;
+    use sea_orm::prelude::Uuid;
     use serde_json::{Value, json};
     use tower::ServiceExt;
 
@@ -151,8 +225,7 @@ mod tests {
         features::auth::{
             access_token::IssuedAccessToken,
             identity::{AccountStatus, Role},
-            refresh_store::IssuedSession,
-            service::{AuthError, AuthService, Session, tests::account},
+            service::{AuthError, AuthService, tests::account},
         },
         state::test_support,
     };
@@ -165,7 +238,9 @@ mod tests {
         signups: Mutex<Vec<(String, String)>>,
         logins: Mutex<Vec<String>>,
         logouts: Mutex<Vec<String>>,
+        logouts_all: Mutex<Vec<Uuid>>,
         outcome: Option<AuthError>,
+        refresh: Mutex<Option<RefreshError>>,
     }
 
     impl StubAuth {
@@ -195,26 +270,65 @@ mod tests {
             if let Some(error) = self.outcome {
                 return Err(error);
             }
-            let account = account(AccountStatus::Unverified, Role::Student);
-            Ok(Session {
-                access_token: IssuedAccessToken {
-                    token: "header.claims.signature".to_owned(),
-                    expires_in: Duration::from_secs(900),
-                },
-                refresh_token: IssuedSession {
-                    token: REFRESH.to_owned(),
-                    family_id: "family".to_owned(),
-                    user_id: account.id.to_string(),
-                    expires_in: Duration::from_secs(604_800),
-                },
-                account,
-            })
+            Ok(session(REFRESH))
+        }
+
+        async fn refresh(&self, refresh_token: &str) -> Result<Session, RefreshError> {
+            assert_eq!(refresh_token, "abc", "the cookie value is passed through");
+            match self.refresh.lock().unwrap().take() {
+                Some(error) => Err(error),
+                None => Ok(session("rotated-token")),
+            }
+        }
+
+        async fn logout_all(&self, user_id: Uuid) -> Result<(), AuthError> {
+            self.logouts_all.lock().unwrap().push(user_id);
+            self.outcome.map_or(Ok(()), Err)
         }
 
         async fn logout(&self, refresh_token: &str) -> Result<(), AuthError> {
             self.logouts.lock().unwrap().push(refresh_token.to_owned());
             self.outcome.map_or(Ok(()), Err)
         }
+    }
+
+    /// A session whose refresh token is `refresh`.
+    fn session(refresh: &str) -> Session {
+        let account = account(AccountStatus::Unverified, Role::Student);
+        Session {
+            access_token: IssuedAccessToken {
+                token: "header.claims.signature".to_owned(),
+                expires_in: Duration::from_secs(900),
+            },
+            refresh_token: successor(refresh, &account.id.to_string()),
+            account,
+        }
+    }
+
+    fn successor(token: &str, user_id: &str) -> IssuedSession {
+        IssuedSession {
+            token: token.to_owned(),
+            family_id: "family".to_owned(),
+            user_id: user_id.to_owned(),
+            expires_in: Duration::from_secs(604_800),
+        }
+    }
+
+    fn stub_refresh(outcome: RefreshError) -> Arc<StubAuth> {
+        let auth = StubAuth::default();
+        *auth.refresh.lock().unwrap() = Some(outcome);
+        Arc::new(auth)
+    }
+
+    fn cookie_request(path: &str, csrf: bool, cookie: Option<&str>) -> Request<Body> {
+        let mut builder = Request::builder().method(Method::POST).uri(path);
+        if csrf {
+            builder = builder.header("x-csrf-protection", "1");
+        }
+        if let Some(cookie) = cookie {
+            builder = builder.header(header::COOKIE, cookie);
+        }
+        builder.body(Body::empty()).unwrap()
     }
 
     /// Sends `request` through the full application router with `auth` stubbed.
@@ -238,16 +352,11 @@ mod tests {
     }
 
     fn logout_request(csrf: bool, cookie: Option<&str>) -> Request<Body> {
-        let mut builder = Request::builder()
-            .method(Method::POST)
-            .uri("/api/auth/logout");
-        if csrf {
-            builder = builder.header("x-csrf-protection", "1");
-        }
-        if let Some(cookie) = cookie {
-            builder = builder.header(header::COOKIE, cookie);
-        }
-        builder.body(Body::empty()).unwrap()
+        cookie_request("/api/auth/logout", csrf, cookie)
+    }
+
+    fn refresh_request(csrf: bool, cookie: Option<&str>) -> Request<Body> {
+        cookie_request("/api/auth/refresh", csrf, cookie)
     }
 
     async fn json_body(response: Response) -> Value {
@@ -399,7 +508,13 @@ mod tests {
 
     #[tokio::test]
     async fn credential_routes_only_accept_post() {
-        for path in ["/api/auth/signup", "/api/auth/login", "/api/auth/logout"] {
+        for path in [
+            "/api/auth/signup",
+            "/api/auth/login",
+            "/api/auth/logout",
+            "/api/auth/refresh",
+            "/api/auth/logout-all",
+        ] {
             let response = send(
                 Arc::new(StubAuth::default()),
                 Request::builder().uri(path).body(Body::empty()).unwrap(),
@@ -529,5 +644,120 @@ mod tests {
         .await;
         assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
         assert!(response.headers().get(header::SET_COOKIE).is_none());
+    }
+
+    #[tokio::test]
+    async fn refresh_rotates_the_cookie_and_returns_a_new_access_token() {
+        let response = send(
+            Arc::new(StubAuth::default()),
+            refresh_request(true, Some("school_refresh=abc")),
+        )
+        .await;
+
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(response.headers()[header::CACHE_CONTROL], "no-store");
+        let cookie = set_cookie(&response);
+        assert!(
+            cookie.starts_with("school_refresh=rotated-token;"),
+            "{cookie}"
+        );
+        assert!(cookie.contains("HttpOnly") && cookie.contains("SameSite=Strict"));
+        let body = json_body(response).await;
+        assert_eq!(body["access_token"], "header.claims.signature");
+        assert!(!body.to_string().contains("rotated-token"));
+    }
+
+    #[tokio::test]
+    async fn refresh_requires_the_csrf_header() {
+        let response = send(
+            Arc::new(StubAuth::default()),
+            refresh_request(false, Some("school_refresh=abc")),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::FORBIDDEN);
+        assert!(response.headers().get(header::SET_COOKIE).is_none());
+    }
+
+    #[tokio::test]
+    async fn refresh_without_a_cookie_or_with_a_rejected_one_clears_it() {
+        for (auth, cookie) in [
+            (Arc::new(StubAuth::default()), None),
+            (
+                stub_refresh(RefreshError::Rejected),
+                Some("school_refresh=abc"),
+            ),
+        ] {
+            let response = send(auth, refresh_request(true, cookie)).await;
+            assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+            assert!(set_cookie(&response).contains("Max-Age=0"));
+            assert_eq!(json_body(response).await["error"]["code"], "unauthorized");
+        }
+    }
+
+    #[tokio::test]
+    async fn refresh_during_a_redis_outage_keeps_the_cookie() {
+        let response = send(
+            stub_refresh(RefreshError::Unavailable),
+            refresh_request(true, Some("school_refresh=abc")),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert!(response.headers().get(header::SET_COOKIE).is_none());
+        assert_eq!(
+            json_body(response).await["error"]["code"],
+            "service_unavailable"
+        );
+    }
+
+    #[tokio::test]
+    async fn refresh_during_a_mysql_outage_still_delivers_the_successor() {
+        let response = send(
+            stub_refresh(RefreshError::AccountUnavailable(successor("next", "user"))),
+            refresh_request(true, Some("school_refresh=abc")),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert!(set_cookie(&response).starts_with("school_refresh=next;"));
+        assert_eq!(response.headers()[header::CACHE_CONTROL], "no-store");
+    }
+
+    #[tokio::test]
+    async fn logout_all_revokes_the_callers_sessions() {
+        let auth = Arc::new(StubAuth::default());
+        let mut state = test_support::default_state().await;
+        let user = Uuid::now_v7();
+        let token = state
+            .access_tokens
+            .issue(user, Role::Student)
+            .unwrap()
+            .token;
+        state.auth = auth.clone();
+        let response = app::router(state)
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/api/auth/logout-all")
+                    .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(response.status(), StatusCode::NO_CONTENT);
+        assert!(set_cookie(&response).contains("Max-Age=0"));
+        assert_eq!(*auth.logouts_all.lock().unwrap(), [user]);
+    }
+
+    #[tokio::test]
+    async fn logout_all_requires_a_valid_access_token() {
+        let auth = Arc::new(StubAuth::default());
+        let response = send(
+            auth.clone(),
+            cookie_request("/api/auth/logout-all", true, Some("school_refresh=abc")),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+        assert!(auth.logouts_all.lock().unwrap().is_empty());
     }
 }
