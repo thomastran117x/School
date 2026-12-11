@@ -385,6 +385,8 @@ pub(crate) mod tests {
         pub unavailable: bool,
         /// Linked provider identities: `(provider, subject)` to user id.
         pub identities: Mutex<HashMap<(IdentityProvider, String), Uuid>>,
+        /// Tenant stored with each identity created by a federated signup.
+        pub tenants: Mutex<HashMap<(IdentityProvider, String), Option<String>>>,
     }
 
     impl FakeIdentityStore {
@@ -521,6 +523,10 @@ pub(crate) mod tests {
             if identities.contains_key(&link) {
                 return Ok(FederatedSignup::IdentityTaken);
             }
+            self.tenants
+                .lock()
+                .unwrap()
+                .insert(link.clone(), identity.tenant_id);
             let status = if identity.email_verified {
                 AccountStatus::Active
             } else {

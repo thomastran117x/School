@@ -51,6 +51,16 @@ impl ProviderCallError {
 }
 
 #[derive(Clone)]
+/// A published key that verifies ID tokens.
+pub(crate) struct SigningKey {
+    /// The RSA public key.
+    pub decoding: DecodingKey,
+    /// The JWK's `issuer` member, when the provider publishes one. Microsoft uses it
+    /// to say which tenant's tokens the key may sign.
+    pub issuer: Option<String>,
+}
+
+#[derive(Clone)]
 /// HTTP client for provider endpoints.
 pub(crate) struct OidcHttp {
     client: reqwest::Client,
@@ -107,7 +117,7 @@ impl OidcHttp {
     pub(crate) async fn fetch_jwks(
         &self,
         url: &Url,
-    ) -> Result<(HashMap<String, DecodingKey>, Duration), ProviderCallError> {
+    ) -> Result<(HashMap<String, SigningKey>, Duration), ProviderCallError> {
         #[derive(Deserialize)]
         struct Jwks {
             keys: Vec<Jwk>,
@@ -121,6 +131,7 @@ impl OidcHttp {
             alg: Option<String>,
             n: Option<String>,
             e: Option<String>,
+            issuer: Option<String>,
         }
         let response = self
             .client
@@ -146,7 +157,13 @@ impl OidcHttp {
             .filter_map(|key| {
                 let decoding =
                     DecodingKey::from_rsa_components(key.n.as_deref()?, key.e.as_deref()?).ok()?;
-                Some((key.kid?, decoding))
+                Some((
+                    key.kid?,
+                    SigningKey {
+                        decoding,
+                        issuer: key.issuer,
+                    },
+                ))
             })
             .collect();
         Ok((keys, ttl))
@@ -190,7 +207,7 @@ fn max_age(header: &str) -> Option<Duration> {
 
 /// The cached signing keys of one provider.
 struct KeySet {
-    keys: HashMap<String, DecodingKey>,
+    keys: HashMap<String, SigningKey>,
     expires: Option<Instant>,
     /// No fetch may start before this time; `None` before the first one.
     next_fetch: Option<Instant>,
@@ -236,7 +253,7 @@ impl JwksCache {
     }
 
     /// Returns the verification key for `kid`.
-    pub(crate) async fn key(&self, kid: &str) -> Result<DecodingKey, KeyLookupError> {
+    pub(crate) async fn key(&self, kid: &str) -> Result<SigningKey, KeyLookupError> {
         let mut set = self.state.lock().await;
         let fresh = set.expires.is_some_and(|expires| Instant::now() < expires);
         if fresh && let Some(key) = set.keys.get(kid) {

@@ -925,5 +925,61 @@ mod tests {
                 FederatedSignup::InvalidIdentity
             );
         }
+
+        #[tokio::test]
+        #[ignore = "requires the integration-test MySQL instance (DATABASE_URL)"]
+        async fn microsoft_identities_keep_their_tenant() {
+            let client = client().await;
+            let store = MySqlIdentityStore::new(client.clone());
+            let subject = format!("ms-{}", Uuid::now_v7().simple());
+            let tenant = "72f988bf-86f1-41af-91ab-2d7cd011db47";
+            let created = store
+                .create_federated_student(
+                    NewStudentAccount::new(&unique_email(), "Ada".to_owned()),
+                    FederatedIdentity {
+                        provider: IdentityProvider::Microsoft,
+                        subject: subject.clone(),
+                        tenant_id: Some(tenant.to_owned()),
+                        email_verified: false,
+                    },
+                )
+                .await
+                .unwrap();
+            let FederatedSignup::Created(user_id) = created else {
+                panic!("expected a new account, got {created:?}");
+            };
+            let link = client
+                .run(move |db| {
+                    Box::pin(
+                        external_identity::Entity::find()
+                            .filter(external_identity::Column::UserId.eq(user_id))
+                            .one(db),
+                    )
+                })
+                .await
+                .unwrap()
+                .expect("the identity is linked");
+            assert_eq!(link.provider, IdentityProvider::Microsoft);
+            assert_eq!(link.tenant_id.as_deref(), Some(tenant));
+            let account = store.find_user(user_id).await.unwrap().unwrap();
+            assert_eq!(account.status, AccountStatus::Unverified);
+
+            assert_eq!(
+                store
+                    .create_federated_student(
+                        NewStudentAccount::new(&unique_email(), "Bo".to_owned()),
+                        FederatedIdentity {
+                            provider: IdentityProvider::Google,
+                            subject: format!("g-{}", Uuid::now_v7().simple()),
+                            tenant_id: Some(tenant.to_owned()),
+                            email_verified: true,
+                        },
+                    )
+                    .await
+                    .unwrap(),
+                FederatedSignup::InvalidIdentity,
+                "only Microsoft identities carry a tenant"
+            );
+        }
     }
 }

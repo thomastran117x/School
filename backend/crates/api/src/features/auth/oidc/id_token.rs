@@ -30,6 +30,7 @@ struct Claims {
     email_verified: Option<bool>,
     name: Option<String>,
     auth_time: Option<i64>,
+    tid: Option<String>,
 }
 
 /// Accepts `true` or `"true"`: some providers send booleans as strings.
@@ -54,6 +55,8 @@ fn flexible_bool<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Option<bo
 pub(crate) struct VerifiedIdentity {
     /// The provider's immutable subject (`sub`).
     pub subject: String,
+    /// Microsoft tenant (`tid`); `None` for other providers.
+    pub tenant_id: Option<String>,
     /// Email address claim, if any.
     pub email: Option<String>,
     /// Whether the provider vouches for the email address.
@@ -88,6 +91,8 @@ pub(crate) enum TokenRejection {
     Invalid,
     /// The issuer is not this provider's.
     Issuer,
+    /// The signing key is not published for the token's issuer.
+    KeyIssuer,
     /// Issued in the future.
     IssuedInFuture,
     /// The nonce does not match this sign-in.
@@ -106,6 +111,7 @@ impl TokenRejection {
             Self::KeysUnavailable => "keys_unavailable",
             Self::Invalid => "invalid",
             Self::Issuer => "issuer",
+            Self::KeyIssuer => "key_issuer",
             Self::IssuedInFuture => "issued_in_future",
             Self::Nonce => "nonce",
             Self::Subject => "subject",
@@ -137,12 +143,15 @@ pub(crate) async fn verify(
     validation.set_audience(&[config.settings.client_id.as_str()]);
     validation.set_required_spec_claims(&["exp", "iat", "iss", "aud", "sub"]);
     validation.leeway = LEEWAY_SECONDS;
-    let claims = decode::<Claims>(token, &key, &validation)
+    let claims = decode::<Claims>(token, &key.decoding, &validation)
         .map_err(|_| TokenRejection::Invalid)?
         .claims;
 
-    if !config.accepts_issuer(&claims.iss) {
+    if !config.accepts_issuer(&claims.iss, claims.tid.as_deref()) {
         return Err(TokenRejection::Issuer);
+    }
+    if !config.accepts_signing_key(key.issuer.as_deref(), &claims.iss, claims.tid.as_deref()) {
+        return Err(TokenRejection::KeyIssuer);
     }
     let now = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -164,8 +173,10 @@ pub(crate) async fn verify(
     }
     Ok(VerifiedIdentity {
         subject: claims.sub,
+        tenant_id: config.tenant(claims.tid),
         email: claims.email.filter(|email| !email.trim().is_empty()),
-        email_verified: claims.email_verified.unwrap_or(false),
+        email_verified: config.trusts_email_verification()
+            && claims.email_verified.unwrap_or(false),
         name: claims.name.filter(|name| !name.trim().is_empty()),
         auth_time: claims.auth_time,
     })
