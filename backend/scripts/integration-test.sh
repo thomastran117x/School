@@ -188,6 +188,11 @@ cargo test --locked -p backend-api --bin backend-api \
     features::courses::store::tests::integration:: \
     -- --ignored
 
+echo "Checking the course workflow end to end (create, publish, join, roster, leave)."
+cargo test --locked -p backend-api --bin backend-api \
+    features::courses::e2e_tests:: \
+    -- --ignored
+
 echo "Checking MySQL connectivity, query deadlines, and pool exhaustion."
 cargo test --locked -p backend-api --bin backend-api \
     infrastructure::database::tests::mysql_pool_enforces_tls_and_timeouts \
@@ -447,6 +452,79 @@ expect_status "$(cookie_post /api/auth/refresh "${deleted_cookie}")" "401" "a re
 expect_status "$(post_json /api/auth/signup "{\"email\":\"${delete_email}\",\"password\":\"a fresh start password\",\"display_name\":\"Again\"}")" "202" "a signup reusing the freed address"
 login_body="${survivor_login_body}"
 sign_in
+
+echo "Verifying the course workflow against the running API."
+# Sends a request with the bearer token in $1. The JSON body is optional.
+as_user() {
+    local token=$1
+    local method=$2
+    local path=$3
+    local body=${4:-}
+    local data=()
+    if [[ -n "${body}" ]]; then
+        data=(--header 'Content-Type: application/json' --data "${body}")
+    fi
+    curl --silent --show-error --output "${RESPONSE_BODY}" --write-out '%{http_code}' \
+        --request "${method}" --header "Authorization: Bearer ${token}" "${data[@]}" \
+        "http://127.0.0.1:${APP_PORT}${path}" || true
+}
+# Prints the first string value of field $1 in the last response.
+field() {
+    grep -o "\"$1\":\"[^\"]*\"" "${RESPONSE_BODY}" | head -n 1 | cut -d'"' -f4
+}
+mysql_exec() {
+    docker compose exec -T --env "MYSQL_PWD=${MYSQL_PASSWORD:-app}" mysql mysql \
+        --user="${MYSQL_USER:-app}" --database="${MYSQL_DATABASE:-app}" --execute "$1"
+}
+# Signs up and signs in a fresh account. Sets ACCESS_TOKEN.
+new_session() {
+    expect_status "$(post_json /api/auth/signup "{\"email\":\"$1\",\"password\":\"course workflow password\",\"display_name\":\"Workflow\"}")" "202" "a workflow signup"
+    login_body="{\"email\":\"$1\",\"password\":\"course workflow password\"}"
+    sign_in
+}
+
+teacher_token="${ACCESS_TOKEN}"
+admin_email="course-admin-$(date +%s%N)@example.com"
+new_session "${admin_email}"
+admin_token="${ACCESS_TOKEN}"
+new_session "course-student-$(date +%s%N)@example.com"
+student_token="${ACCESS_TOKEN}"
+
+expect_status "$(as_user "${teacher_token}" POST /api/courses '{"title":"Too early"}')" "403" "a course by a user without the instructor role"
+# Administrators are provisioned out-of-band, as documented in the README.
+mysql_exec "UPDATE users SET role = 'ADMIN', account_status = 'ACTIVE', email_verified_at = CURRENT_TIMESTAMP(6) WHERE normalized_email = '${admin_email}';"
+expect_status "$(as_user "${admin_token}" GET "/api/admin/users?email=${signup_email}")" "200" "an administrator looking up the teacher"
+teacher_id="$(field id)"
+expect_status "$(as_user "${student_token}" PUT "/api/admin/users/${teacher_id}/instructor")" "403" "a student granting the instructor role"
+expect_status "$(as_user "${admin_token}" PUT "/api/admin/users/${teacher_id}/instructor")" "204" "an administrator granting the instructor role"
+
+expect_status "$(as_user "${teacher_token}" POST /api/courses '{"title":"Integration Course"}')" "201" "a course by an instructor"
+grep -q '"status":"DRAFT"' "${RESPONSE_BODY}"
+course_path="/api/courses/$(field id)"
+expect_status "$(as_user "${teacher_token}" POST "${course_path}/publish")" "200" "publishing the course"
+expect_status "$(as_user "${teacher_token}" POST "${course_path}/join-code" '{}')" "201" "creating a join code"
+join_body="{\"code\":\"$(field code)\"}"
+expect_status "$(as_user "${student_token}" GET "${course_path}")" "404" "the course before joining"
+expect_status "$(as_user "${student_token}" POST /api/courses/join "${join_body}")" "201" "joining with the code"
+expect_status "$(as_user "${student_token}" POST /api/courses/join "${join_body}")" "200" "joining again"
+expect_status "$(as_user "${student_token}" GET /api/courses/mine)" "200" "the student's courses"
+grep -q '"title":"Integration Course"' "${RESPONSE_BODY}"
+expect_status "$(as_user "${student_token}" GET "${course_path}/members")" "200" "the roster"
+if grep -q '@example.com' "${RESPONSE_BODY}"; then
+    echo "Students must not see email addresses in the roster." >&2
+    exit 1
+fi
+expect_status "$(as_user "${student_token}" POST "${course_path}/leave")" "204" "leaving the course"
+expect_status "$(as_user "${teacher_token}" POST "${course_path}/archive")" "200" "archiving the course"
+expect_status "$(as_user "${student_token}" POST /api/courses/join "${join_body}")" "404" "joining an archived course"
+grep -q '"invalid_join_code"' "${RESPONSE_BODY}"
+if grep -q "$(cut -d'"' -f4 <<<"${join_body}")" "${API_LOG}"; then
+    echo "Join codes must never be logged." >&2
+    exit 1
+fi
+grep -q 'course_joined' "${API_LOG}"
+login_body="${survivor_login_body}"
+ACCESS_TOKEN="${teacher_token}"
 
 echo "Verifying the per-address email limit throttles reset requests."
 throttled_email="throttled-$(date +%s%N)@example.com"
