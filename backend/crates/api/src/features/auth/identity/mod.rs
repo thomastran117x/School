@@ -30,7 +30,7 @@ pub(crate) use models::{
     PasswordHash, Role,
 };
 #[cfg(test)]
-pub(crate) use store::{DELETED_DISPLAY_NAME, LinkedIdentity};
+pub(crate) use store::{DELETED_DISPLAY_NAME, LinkedIdentity, delete_account};
 pub(crate) use store::{
     DeletionOutcome, FederatedIdentity, FederatedSignup, IdentityStore, IdentityStoreError,
     InstructorOutcome, LinkOutcome, LocalLogin, MySqlIdentityStore, SignInMethods, SignupOutcome,

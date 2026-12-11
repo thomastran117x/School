@@ -28,6 +28,8 @@
 //!
 //! [`DatabaseClient::run`]: crate::infrastructure::DatabaseClient::run
 
+use std::fmt;
+
 use sea_orm::{
     ActiveModelTrait,
     ActiveValue::Set,
@@ -48,7 +50,7 @@ use super::{
     page::{Cursor, Page, PageRequest},
     transition_status,
 };
-use crate::features::auth::identity::entities::user;
+use crate::features::auth::identity::{AccountStatus, entities::user};
 
 /// Outer `DbErr` for infrastructure failures, inner [`MembershipError`] for
 /// expected domain outcomes.
@@ -704,12 +706,124 @@ where
     Ok(Ok(()))
 }
 
-/// Removes a member from a course.
+/// One row of a course roster.
+///
+/// `Debug` omits the name and email address, which are personal data.
+#[derive(Clone, PartialEq, Eq, FromQueryResult)]
+pub struct RosterMember {
+    /// The member's account id.
+    pub user_id: Uuid,
+    /// Display name.
+    pub display_name: String,
+    /// Email address; only managers may be shown it.
+    pub email: Option<String>,
+    /// Role in the course.
+    pub role: CourseRole,
+    /// When the membership was created (UTC).
+    pub joined_at: DateTime,
+}
+
+impl fmt::Debug for RosterMember {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("RosterMember")
+            .field("user_id", &self.user_id)
+            .field("role", &self.role)
+            .finish_non_exhaustive()
+    }
+}
+
+/// Position of a role in the roster, which lists instructors first.
+///
+/// Must agree with the byte order of the stored role names, because the listing
+/// orders by that indexed column.
+fn roster_group(role: CourseRole) -> u8 {
+    match role {
+        CourseRole::Instructor => 0,
+        CourseRole::Student => 1,
+    }
+}
+
+/// Lists the members of a course: instructors first, then by join time.
+///
+/// Accounts that are deleted or awaiting deletion are left out, although their
+/// memberships are kept. Ordered by `(role, created_at, user_id)`, which is unique
+/// per course and served by `idx_course_memberships_course_role_created`.
+///
+/// # Errors
+///
+/// Returns the `DbErr` when the query fails.
+pub async fn roster<C>(
+    db: &C,
+    course_id: Uuid,
+    role: Option<CourseRole>,
+    page: PageRequest,
+) -> Result<Page<RosterMember>, DbErr>
+where
+    C: ConnectionTrait,
+{
+    use course_membership::Column as Membership;
+    let mut query = course_membership::Entity::find()
+        .select_only()
+        .columns([Membership::UserId, Membership::Role])
+        .columns([user::Column::DisplayName, user::Column::Email])
+        .column_as(Membership::CreatedAt, "joined_at")
+        .join(JoinType::InnerJoin, course_membership::Relation::User.def())
+        .filter(Membership::CourseId.eq(course_id))
+        .filter(
+            user::Column::AccountStatus
+                .is_not_in([AccountStatus::Deleted, AccountStatus::PendingDeletion]),
+        );
+    if let Some(role) = role {
+        query = query.filter(Membership::Role.eq(role));
+    }
+    if let Some(after) = page.after {
+        let same_role = if after.group == roster_group(CourseRole::Instructor) {
+            CourseRole::Instructor
+        } else {
+            CourseRole::Student
+        };
+        let later_in_role = Condition::all().add(Membership::Role.eq(same_role)).add(
+            Condition::any()
+                .add(Membership::CreatedAt.gt(after.at))
+                .add(
+                    Condition::all()
+                        .add(Membership::CreatedAt.eq(after.at))
+                        .add(Membership::UserId.gt(after.id)),
+                ),
+        );
+        query = query.filter(
+            Condition::any()
+                .add(Membership::Role.gt(same_role))
+                .add(later_in_role),
+        );
+    }
+    let rows = query
+        .order_by_asc(Membership::Role)
+        .order_by_asc(Membership::CreatedAt)
+        .order_by_asc(Membership::UserId)
+        .limit(page.fetch())
+        .into_model::<RosterMember>()
+        .all(db)
+        .await?;
+    Ok(page.finish(rows, |row| Cursor {
+        group: roster_group(row.role),
+        at: row.joined_at,
+        id: row.user_id,
+    }))
+}
+
+/// Removes a member from a course that is not archived.
+///
+/// An archived course is read-only history, so its memberships are frozen. The
+/// owner can never be removed, which also guarantees that every course keeps at
+/// least one instructor.
 ///
 /// # Errors
 ///
 /// Domain: [`MembershipError::CourseNotFound`], [`MembershipError::NotMember`],
-/// or [`MembershipError::OwnerMustRemainInstructor`] when removing the owner.
+/// [`MembershipError::CourseArchived`], or
+/// [`MembershipError::OwnerMustRemainInstructor`] when removing the owner.
 pub async fn remove_member<C>(db: &C, course_id: Uuid, user_id: Uuid) -> StoreResult<()>
 where
     C: TransactionTrait,
@@ -720,6 +834,9 @@ where
     };
     if course.owner_user_id == user_id {
         return abort(txn, Ok(Err(MembershipError::OwnerMustRemainInstructor))).await;
+    }
+    if course.status == CourseStatus::Archived {
+        return abort(txn, Ok(Err(MembershipError::CourseArchived))).await;
     }
     let deleted = course_membership::Entity::delete_by_id((course_id, user_id))
         .exec(&txn)
@@ -1263,6 +1380,150 @@ mod tests {
         fn in_seconds(seconds: i64) -> Option<DateTime> {
             let at = now_utc().and_utc().timestamp() + seconds;
             sea_orm::prelude::ChronoDateTimeUtc::from_timestamp(at, 0).map(|at| at.naive_utc())
+        }
+
+        async fn members(
+            client: &DatabaseClient,
+            course: Uuid,
+            role: Option<CourseRole>,
+            page: PageRequest,
+        ) -> Page<RosterMember> {
+            run(client, move |db| Box::pin(roster(db, course, role, page))).await
+        }
+
+        async fn enrol(client: &DatabaseClient, course: Uuid, user: Uuid, role: CourseRole) {
+            run(client, move |db| {
+                Box::pin(add_member(db, course, user, role))
+            })
+            .await
+            .expect("the user should be added");
+        }
+
+        #[tokio::test(flavor = "multi_thread")]
+        #[ignore = "requires the integration-test MySQL service"]
+        async fn rosters_never_mix_courses_and_leave_out_deleted_accounts() {
+            let client = client().await;
+            let (id, owner) = published_course(&client).await;
+            let (other, other_owner) = published_course(&client).await;
+            let student = new_user(&client).await;
+            let leaver = new_user(&client).await;
+            let elsewhere = new_user(&client).await;
+            enrol(&client, id, student, CourseRole::Student).await;
+            enrol(&client, id, leaver, CourseRole::Student).await;
+            enrol(&client, other, elsewhere, CourseRole::Student).await;
+            // The same student teaches the other course.
+            enrol(&client, other, student, CourseRole::Instructor).await;
+            run(&client, move |db| {
+                Box::pin(crate::features::auth::identity::delete_account(db, leaver))
+            })
+            .await;
+
+            let all = PageRequest::new(None, None).unwrap();
+            for (course, role, expected) in [
+                (
+                    id,
+                    None,
+                    vec![
+                        (owner, CourseRole::Instructor),
+                        (student, CourseRole::Student),
+                    ],
+                ),
+                (
+                    id,
+                    Some(CourseRole::Student),
+                    vec![(student, CourseRole::Student)],
+                ),
+                (
+                    other,
+                    None,
+                    vec![
+                        (other_owner, CourseRole::Instructor),
+                        (student, CourseRole::Instructor),
+                        (elsewhere, CourseRole::Student),
+                    ],
+                ),
+                (Uuid::now_v7(), None, vec![]),
+            ] {
+                let page = members(&client, course, role, all).await;
+                let found: Vec<_> = page.items.iter().map(|m| (m.user_id, m.role)).collect();
+                assert_eq!(found, expected);
+            }
+            assert_eq!(
+                role_of(&client, id, leaver).await,
+                Some(CourseRole::Student),
+                "the membership itself is kept"
+            );
+        }
+
+        #[tokio::test(flavor = "multi_thread")]
+        #[ignore = "requires the integration-test MySQL service"]
+        async fn rosters_page_across_roles_without_gaps_or_repeats() {
+            let client = client().await;
+            let (id, owner) = published_course(&client).await;
+            let mut instructors = vec![owner];
+            let mut students = Vec::new();
+            for n in 0..6 {
+                let user = new_user(&client).await;
+                let role = if n % 3 == 0 {
+                    instructors.push(user);
+                    CourseRole::Instructor
+                } else {
+                    students.push(user);
+                    CourseRole::Student
+                };
+                enrol(&client, id, user, role).await;
+            }
+            // Identical join times leave role and id to order by.
+            let time = DateTime::default();
+            run(&client, move |db| {
+                Box::pin(
+                    course_membership::Entity::update_many()
+                        .col_expr(course_membership::Column::CreatedAt, Expr::value(time))
+                        .filter(course_membership::Column::CourseId.eq(id))
+                        .exec(db),
+                )
+            })
+            .await;
+            instructors.sort();
+            students.sort();
+            let expected = [instructors, students].concat();
+
+            for limit in [1, 2, 3, 7] {
+                let mut found = Vec::new();
+                let mut after = None;
+                loop {
+                    let page = members(&client, id, None, PageRequest { limit, after }).await;
+                    found.extend(page.items.iter().map(|member| member.user_id));
+                    after = page.next;
+                    if after.is_none() {
+                        break;
+                    }
+                }
+                assert_eq!(found, expected, "limit {limit}");
+            }
+        }
+
+        #[tokio::test(flavor = "multi_thread")]
+        #[ignore = "requires the integration-test MySQL service"]
+        async fn members_leave_open_courses_but_not_archived_ones() {
+            let client = client().await;
+            let (id, owner) = published_course(&client).await;
+            let (stays, leaves) = (new_user(&client).await, new_user(&client).await);
+            enrol(&client, id, stays, CourseRole::Student).await;
+            enrol(&client, id, leaves, CourseRole::Student).await;
+            let leave = |user| run(&client, move |db| Box::pin(remove_member(db, id, user)));
+
+            assert_eq!(leave(leaves).await, Ok(()));
+            assert_eq!(leave(leaves).await, Err(MembershipError::NotMember));
+            assert_eq!(
+                leave(owner).await,
+                Err(MembershipError::OwnerMustRemainInstructor)
+            );
+            set_status(&client, id, CourseStatus::Archived)
+                .await
+                .unwrap();
+            assert_eq!(leave(stays).await, Err(MembershipError::CourseArchived));
+            assert_eq!(memberships_of(&client, id).await, 2);
         }
 
         #[tokio::test(flavor = "multi_thread")]
