@@ -51,6 +51,9 @@ pub enum KeyNamespace {
     /// Per-user, per-kind send cooldown that stops one inbox being flooded.
     /// Default TTL: 15 minutes.
     MailCooldown,
+    /// One pending OpenID Connect sign-in, keyed by the hash of its `state`.
+    /// Default TTL: 10 minutes.
+    OAuthTransaction,
 }
 
 impl KeyNamespace {
@@ -70,6 +73,7 @@ impl KeyNamespace {
             Self::EmailToken => "email_token",
             Self::EmailTokenUser => "email_token_user",
             Self::MailCooldown => "mail_cooldown",
+            Self::OAuthTransaction => "oauth_transaction",
         }
     }
 
@@ -86,6 +90,7 @@ impl KeyNamespace {
             }
             Self::EmailToken | Self::EmailTokenUser => Duration::from_secs(24 * 60 * 60),
             Self::MailCooldown => Duration::from_secs(15 * 60),
+            Self::OAuthTransaction => Duration::from_secs(10 * 60),
         }
     }
 }
@@ -180,6 +185,7 @@ mod tests {
             KeyNamespace::EmailToken,
             KeyNamespace::EmailTokenUser,
             KeyNamespace::MailCooldown,
+            KeyNamespace::OAuthTransaction,
         ] {
             assert!(namespace.default_ttl() > Duration::ZERO);
             assert!(namespace.default_ttl() <= MAX_TTL);

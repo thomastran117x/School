@@ -76,9 +76,57 @@ pub struct Settings {
     pub mail: MailSettings,
     /// Lifetimes of email verification and password-reset tokens.
     pub email_tokens: EmailTokenSettings,
-    /// Origin of the browser application, used to build links in emails. The mail
-    /// worker refuses to start without it.
+    /// Origin of the browser application, used to build links in emails and the
+    /// OAuth result redirect. The mail worker and any configured OAuth provider
+    /// require it.
     pub frontend_base_url: Option<Url>,
+    /// OpenID Connect sign-in providers; an unconfigured provider is disabled.
+    pub oauth: OAuthSettings,
+}
+
+/// Production Google OpenID Connect issuer.
+pub const GOOGLE_ISSUER: &str = "https://accounts.google.com";
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+/// Configured OpenID Connect providers.
+pub struct OAuthSettings {
+    /// Google sign-in, when `OAUTH_GOOGLE_*` is configured.
+    pub google: Option<OidcClientSettings>,
+}
+
+#[derive(Clone, PartialEq, Eq)]
+/// One OpenID Connect client registration.
+///
+/// Its `Debug` output redacts the client secret.
+pub struct OidcClientSettings {
+    /// OAuth client id; also the required ID-token audience.
+    pub client_id: String,
+    /// OAuth client secret, sent only to the token endpoint.
+    pub client_secret: String,
+    /// Exact callback URL registered with the provider.
+    pub redirect_uri: Url,
+    /// Expected ID-token issuer.
+    pub issuer: String,
+    /// Authorization endpoint the browser is sent to.
+    pub authorization_url: Url,
+    /// Token endpoint for the server-side code exchange.
+    pub token_url: Url,
+    /// JSON Web Key Set with the provider's signing keys.
+    pub jwks_url: Url,
+}
+
+impl std::fmt::Debug for OidcClientSettings {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("OidcClientSettings")
+            .field("client_id", &self.client_id)
+            .field("client_secret", &"[REDACTED]")
+            .field("redirect_uri", &self.redirect_uri.as_str())
+            .field("issuer", &self.issuer)
+            .field("authorization_url", &self.authorization_url.as_str())
+            .field("token_url", &self.token_url.as_str())
+            .field("jwks_url", &self.jwks_url.as_str())
+            .finish()
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -775,7 +823,34 @@ impl Settings {
                 )?,
             },
             frontend_base_url: frontend_base_url(&get, environment)?,
+            oauth: OAuthSettings {
+                google: oidc_client(
+                    &get,
+                    environment,
+                    &OidcKeys {
+                        client_id: "OAUTH_GOOGLE_CLIENT_ID",
+                        client_secret: "OAUTH_GOOGLE_CLIENT_SECRET",
+                        redirect_uri: "OAUTH_GOOGLE_REDIRECT_URI",
+                        issuer: ("OAUTH_GOOGLE_ISSUER", GOOGLE_ISSUER),
+                        authorization_url: (
+                            "OAUTH_GOOGLE_AUTHORIZATION_URL",
+                            "https://accounts.google.com/o/oauth2/v2/auth",
+                        ),
+                        token_url: (
+                            "OAUTH_GOOGLE_TOKEN_URL",
+                            "https://oauth2.googleapis.com/token",
+                        ),
+                        jwks_url: (
+                            "OAUTH_GOOGLE_JWKS_URL",
+                            "https://www.googleapis.com/oauth2/v3/certs",
+                        ),
+                    },
+                )?,
+            },
         };
+        if settings.oauth.google.is_some() && settings.frontend_base_url.is_none() {
+            return Err(ConfigError::OAuthRequiresFrontend);
+        }
 
         let server_address = settings.server_address()?;
         if settings.metrics.enabled && settings.metrics.address == server_address {
@@ -1124,6 +1199,68 @@ fn mail_settings(
     })
 }
 
+/// Environment variable names, and endpoint defaults, of one OIDC provider.
+struct OidcKeys {
+    client_id: &'static str,
+    client_secret: &'static str,
+    redirect_uri: &'static str,
+    issuer: (&'static str, &'static str),
+    authorization_url: (&'static str, &'static str),
+    token_url: (&'static str, &'static str),
+    jwks_url: (&'static str, &'static str),
+}
+
+/// Parses one OpenID Connect client registration.
+///
+/// The provider is disabled when its client id, secret and redirect URI are all
+/// unset; setting only some is an error. Every URL must be HTTPS outside
+/// development, so a typo cannot send codes or secrets in plain text.
+fn oidc_client(
+    get: &impl Fn(&str) -> Option<String>,
+    environment: Environment,
+    keys: &OidcKeys,
+) -> Result<Option<OidcClientSettings>, ConfigError> {
+    let client_id = non_empty(get(keys.client_id));
+    let client_secret = non_empty(get(keys.client_secret));
+    let redirect_uri = non_empty(get(keys.redirect_uri));
+    let (Some(client_id), Some(client_secret), Some(redirect_uri)) = (
+        client_id.clone(),
+        client_secret.clone(),
+        redirect_uri.clone(),
+    ) else {
+        if client_id.is_some() || client_secret.is_some() || redirect_uri.is_some() {
+            return Err(ConfigError::IncompleteOAuthClient(keys.client_id));
+        }
+        return Ok(None);
+    };
+    let secure_url = |key: &'static str, value: &str| -> Result<Url, ConfigError> {
+        let url = validate_url_scheme(key, value, &["http", "https"])?;
+        if url.scheme() != "https" && environment != Environment::Development {
+            return Err(ConfigError::InsecureOAuthUrl(key));
+        }
+        if url.fragment().is_some() || !url.username().is_empty() || url.password().is_some() {
+            return Err(ConfigError::InvalidUrl(key));
+        }
+        Ok(url)
+    };
+    let endpoint = |(key, default): (&'static str, &'static str)| {
+        secure_url(key, &optional(get, key, default))
+    };
+    let redirect_uri = secure_url(keys.redirect_uri, &redirect_uri)?;
+    if redirect_uri.query().is_some() {
+        return Err(ConfigError::InvalidUrl(keys.redirect_uri));
+    }
+    Ok(Some(OidcClientSettings {
+        client_id,
+        client_secret,
+        redirect_uri,
+        issuer: optional(get, keys.issuer.0, keys.issuer.1),
+        authorization_url: endpoint(keys.authorization_url)?,
+        token_url: endpoint(keys.token_url)?,
+        jwks_url: endpoint(keys.jwks_url)?,
+    }))
+}
+
 /// Parses the optional browser-application origin used in email links.
 ///
 /// Links carry one-time tokens, so the origin must be HTTPS outside development.
@@ -1400,6 +1537,15 @@ pub enum ConfigError {
     /// `FRONTEND_BASE_URL` was not an exact `http(s)://host[:port]` origin.
     #[error("FRONTEND_BASE_URL must be an origin such as https://school.example.edu")]
     InvalidFrontendBaseUrl,
+    /// Only some of an OAuth provider's client id, secret and redirect URI were set.
+    #[error("{0} and the matching client secret and redirect URI must be set together")]
+    IncompleteOAuthClient(&'static str),
+    /// An OAuth URL used plain HTTP outside development.
+    #[error("{0} must use https outside APP_ENV=development")]
+    InsecureOAuthUrl(&'static str),
+    /// An OAuth provider was configured without `FRONTEND_BASE_URL`.
+    #[error("FRONTEND_BASE_URL is required when an OAuth provider is configured")]
+    OAuthRequiresFrontend,
     /// `FRONTEND_BASE_URL` used plain HTTP outside development.
     #[error("FRONTEND_BASE_URL must use https outside APP_ENV=development")]
     InsecureFrontendBaseUrl,
@@ -2227,5 +2373,57 @@ mod tests {
                 "{invalid}"
             );
         }
+    }
+
+    #[test]
+    fn oauth_providers_are_optional_complete_and_secure() {
+        let with = |extra: &[(&'static str, &'static str)]| {
+            let mut values = required_values();
+            values.extend_from_slice(extra);
+            settings(&values)
+        };
+        assert!(with(&[]).unwrap().oauth.google.is_none());
+
+        let google = [
+            ("OAUTH_GOOGLE_CLIENT_ID", "client-123"),
+            ("OAUTH_GOOGLE_CLIENT_SECRET", "s3cr3t-value"),
+            (
+                "OAUTH_GOOGLE_REDIRECT_URI",
+                "https://api.example.edu/api/auth/oauth/google/callback",
+            ),
+            ("FRONTEND_BASE_URL", "https://school.example.edu"),
+        ];
+        let loaded = with(&google).unwrap().oauth.google.unwrap();
+        assert_eq!(loaded.client_id, "client-123");
+        assert_eq!(loaded.issuer, GOOGLE_ISSUER);
+        assert_eq!(
+            loaded.token_url.as_str(),
+            "https://oauth2.googleapis.com/token"
+        );
+        let debug = format!("{loaded:?}");
+        assert!(!debug.contains("s3cr3t-value"), "{debug}");
+
+        assert_eq!(
+            with(&google[..3]).err(),
+            Some(ConfigError::OAuthRequiresFrontend)
+        );
+        assert_eq!(
+            with(&[("OAUTH_GOOGLE_CLIENT_ID", "client-123")]).err(),
+            Some(ConfigError::IncompleteOAuthClient("OAUTH_GOOGLE_CLIENT_ID"))
+        );
+        let mut insecure = google.to_vec();
+        insecure.push(("OAUTH_GOOGLE_TOKEN_URL", "http://idp.test/token"));
+        assert_eq!(
+            with(&insecure).err(),
+            Some(ConfigError::InsecureOAuthUrl("OAUTH_GOOGLE_TOKEN_URL"))
+        );
+        insecure.extend([
+            ("APP_ENV", "development"),
+            ("FRONTEND_BASE_URL", "http://localhost:3040"),
+        ]);
+        assert!(
+            with(&insecure).is_ok(),
+            "plain HTTP is allowed in development"
+        );
     }
 }

@@ -28,6 +28,8 @@ metrics = "0.24"
 metrics-exporter-prometheus = { version = "0.18", default-features = false }
 opensearch = { version = "2.4", default-features = false, features = ["native-tls"] }
 rand = "0.8"
+# OpenID Connect token exchange and JWKS fetches; the same 0.13 line opensearch uses.
+reqwest = { version = "0.13", default-features = false, features = ["form", "json", "native-tls"] }
 redis = { version = "1.0", features = ["tokio-native-tls-comp", "connection-manager"] }
 sea-orm = { version = "1.1", default-features = false, features = ["macros", "runtime-tokio-native-tls", "sqlx-mysql", "with-chrono", "with-uuid"] }
 sea-orm-migration = { version = "1.1", default-features = false, features = ["cli", "runtime-tokio-native-tls", "sqlx-mysql"] }

@@ -25,9 +25,14 @@ use std::sync::Arc;
 use anyhow::Context;
 use features::{
     auth::{
-        access_token::AccessTokenService, email_token::RedisEmailTokenStore,
-        identity::MySqlIdentityStore, password::PasswordHashing, recovery::DefaultRecoveryService,
-        refresh_store::RedisRefreshSessionStore, service::DefaultAuthService,
+        access_token::AccessTokenService,
+        email_token::RedisEmailTokenStore,
+        identity::MySqlIdentityStore,
+        oidc::{DefaultOidcService, OidcHttp, RedisTransactionStore},
+        password::PasswordHashing,
+        recovery::DefaultRecoveryService,
+        refresh_store::RedisRefreshSessionStore,
+        service::DefaultAuthService,
     },
     courses::cache::CourseCache,
     health::DatastoreHealthService,
@@ -152,6 +157,16 @@ async fn serve(settings: config::Settings) -> anyhow::Result<()> {
         passwords,
         refresh_sessions.clone(),
     ));
+    let oidc = Arc::new(DefaultOidcService::new(
+        &settings.oauth,
+        OidcHttp::new(settings.environment == config::Environment::Development),
+        Arc::new(RedisTransactionStore::new(redis.clone())),
+        identities.clone(),
+        refresh_sessions.clone(),
+    ));
+    if settings.oauth.google.is_some() {
+        tracing::info!(provider = "google", "OpenID Connect provider enabled");
+    }
     let users = Arc::new(DefaultUserService::new(identities));
     let course_cache = Arc::new(CourseCache::new(
         redis.clone(),
@@ -182,6 +197,7 @@ async fn serve(settings: config::Settings) -> anyhow::Result<()> {
         access_tokens,
         auth,
         recovery,
+        oidc,
         users,
         course_cache,
         metrics: metrics.clone(),

@@ -21,7 +21,7 @@ use crate::{
     config::Settings,
     features::{
         auth::{
-            access_token::AccessTokenService, recovery::RecoveryService,
+            access_token::AccessTokenService, oidc::OidcService, recovery::RecoveryService,
             refresh_store::RefreshSessionStore, service::AuthService,
         },
         courses::cache::CourseCache,
@@ -58,6 +58,8 @@ pub struct AppState {
     pub(crate) auth: Arc<dyn AuthService>,
     /// Email verification and password recovery use cases.
     pub(crate) recovery: Arc<dyn RecoveryService>,
+    /// OpenID Connect sign-in use cases.
+    pub(crate) oidc: Arc<dyn OidcService>,
     /// User use cases (current profile).
     pub(crate) users: Arc<dyn UserService>,
     /// Fail-open Redis cache for course catalogue reads.
@@ -91,6 +93,8 @@ pub(crate) struct AppStateParts {
     pub(crate) auth: Arc<dyn AuthService>,
     /// Recovery service implementation.
     pub(crate) recovery: Arc<dyn RecoveryService>,
+    /// OpenID Connect service implementation.
+    pub(crate) oidc: Arc<dyn OidcService>,
     /// User service implementation.
     pub(crate) users: Arc<dyn UserService>,
     /// Course catalogue cache.
@@ -114,6 +118,7 @@ impl AppState {
             access_tokens: parts.access_tokens,
             auth: parts.auth,
             recovery: parts.recovery,
+            oidc: parts.oidc,
             users: parts.users,
             course_cache: parts.course_cache,
             metrics: parts.metrics,
@@ -170,9 +175,13 @@ pub(crate) mod test_support {
         },
         features::{
             auth::{
-                access_token::AccessTokenService, email_token::RedisEmailTokenStore,
-                identity::MySqlIdentityStore, password::PasswordHashing,
-                recovery::DefaultRecoveryService, refresh_store::RedisRefreshSessionStore,
+                access_token::AccessTokenService,
+                email_token::RedisEmailTokenStore,
+                identity::MySqlIdentityStore,
+                oidc::{DefaultOidcService, OidcHttp, RedisTransactionStore},
+                password::PasswordHashing,
+                recovery::DefaultRecoveryService,
+                refresh_store::RedisRefreshSessionStore,
                 service::DefaultAuthService,
             },
             courses::cache::CourseCache,
@@ -251,6 +260,13 @@ pub(crate) mod test_support {
             PasswordHashing::new(),
             refresh_sessions.clone(),
         ));
+        let oidc = Arc::new(DefaultOidcService::new(
+            &settings.oauth,
+            OidcHttp::new(true),
+            Arc::new(RedisTransactionStore::new(redis.clone())),
+            identities.clone(),
+            refresh_sessions.clone(),
+        ));
         let users = Arc::new(DefaultUserService::new(identities));
         let metrics = Metrics::new().expect("fixed metric buckets are valid");
         // Effectively unlimited so unrelated router tests are never throttled.
@@ -272,6 +288,7 @@ pub(crate) mod test_support {
             access_tokens,
             auth,
             recovery,
+            oidc,
             users,
             course_cache,
             metrics,

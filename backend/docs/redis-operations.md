@@ -73,6 +73,7 @@ An eviction on the auth instance is an incident. Alert on `evicted_keys > 0`.
 | `course` list | 60 s | `COURSE_CACHE_LIST_TTL_SECONDS` |
 | `course` `ver.*`, `gen.v1` | 24 hours | fixed |
 | `ratelimit` | Idle buckets expire (about 1 minute default) | rate-limit script |
+| `oauth_transaction` | 10 minutes (single use; taken by the callback) | fixed |
 | `mail_cooldown` | 60 s (links) / 15 min (notices) | fixed per message kind |
 | `mail_outbox`, `mail_dead_letter` streams | 30 days, refreshed on every write; length capped near 10,000 entries | fixed |
 | `email_token`, `email_token_user` | 24 hours (verification) / 30 minutes (reset) | `EMAIL_VERIFICATION_TTL_SECONDS`, `PASSWORD_RESET_TTL_SECONDS` |

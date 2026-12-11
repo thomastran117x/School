@@ -10,6 +10,9 @@
 //! - `POST /verify-email`, `/resend-verification`, `/forgot-password` and
 //!   `/reset-password` verify addresses and recover passwords through one-time
 //!   email links (AUTH-13).
+//! - `POST /oauth/{provider}/start` and `GET /oauth/{provider}/callback` sign in
+//!   with an OpenID Connect provider (AUTH-08); see
+//!   [`oidc`](crate::features::auth::oidc).
 //!
 //! Authorization guards for every protected route live in
 //! [`guard`](crate::features::auth::guard)
@@ -37,10 +40,9 @@ pub(crate) mod email_token;
 #[allow(dead_code)]
 pub(crate) mod guard;
 mod handlers;
-// Entity types and OAuth insert models are consumed by AUTH-08/09.
-#[allow(dead_code, unused_imports)]
 pub(crate) mod identity;
 mod models;
+pub(crate) mod oidc;
 pub(crate) mod password;
 pub(crate) mod recovery;
 pub(crate) mod refresh_store;
@@ -74,5 +76,7 @@ pub(crate) fn router(limiter: &RateLimiter) -> Router<AppState> {
         .route("/refresh", post(handlers::refresh))
         .route("/logout", post(handlers::logout))
         .route("/logout-all", post(handlers::logout_all));
-    credentials.merge(sessions)
+    credentials
+        .merge(sessions)
+        .nest("/oauth", oidc::router(limiter))
 }

@@ -366,7 +366,10 @@ pub(crate) mod tests {
         config::Settings,
         features::{
             auth::{
-                identity::{AccountStatus, PasswordHash, Role},
+                identity::{
+                    AccountStatus, FederatedIdentity, FederatedSignup, IdentityProvider,
+                    PasswordHash, Role,
+                },
                 refresh_store::RotationOutcome,
             },
             mail::outbox::tests::FakeOutbox,
@@ -380,9 +383,19 @@ pub(crate) mod tests {
         pub accounts: Mutex<HashMap<String, (UserAccount, Option<PasswordHash>)>>,
         /// When set, every call fails as unavailable.
         pub unavailable: bool,
+        /// Linked provider identities: `(provider, subject)` to user id.
+        pub identities: Mutex<HashMap<(IdentityProvider, String), Uuid>>,
     }
 
     impl FakeIdentityStore {
+        /// Links `(provider, subject)` to the existing account `user_id`.
+        pub(crate) fn link(&self, provider: IdentityProvider, subject: &str, user_id: Uuid) {
+            self.identities
+                .lock()
+                .unwrap()
+                .insert((provider, subject.to_owned()), user_id);
+        }
+
         /// Adds an account; returns its id.
         pub(crate) fn insert(
             &self,
@@ -467,6 +480,58 @@ pub(crate) mod tests {
                 .values()
                 .find(|(account, _)| account.id == id)
                 .map(|(account, _)| account.clone()))
+        }
+
+        async fn find_by_external_identity(
+            &self,
+            provider: IdentityProvider,
+            subject: &str,
+        ) -> Result<Option<UserAccount>, IdentityStoreError> {
+            if self.unavailable {
+                return Err(IdentityStoreError::Unavailable);
+            }
+            let Some(user_id) = self
+                .identities
+                .lock()
+                .unwrap()
+                .get(&(provider, subject.to_owned()))
+                .copied()
+            else {
+                return Ok(None);
+            };
+            self.find_user(user_id).await
+        }
+
+        async fn create_federated_student(
+            &self,
+            account: NewStudentAccount,
+            identity: FederatedIdentity,
+        ) -> Result<FederatedSignup, IdentityStoreError> {
+            if self.unavailable {
+                return Err(IdentityStoreError::Unavailable);
+            }
+            let active = account.into_active_model();
+            let normalized = active.normalized_email.unwrap().unwrap();
+            let mut accounts = self.accounts.lock().unwrap();
+            if accounts.contains_key(&normalized) {
+                return Ok(FederatedSignup::EmailTaken);
+            }
+            let mut identities = self.identities.lock().unwrap();
+            let link = (identity.provider, identity.subject);
+            if identities.contains_key(&link) {
+                return Ok(FederatedSignup::IdentityTaken);
+            }
+            let status = if identity.email_verified {
+                AccountStatus::Active
+            } else {
+                AccountStatus::Unverified
+            };
+            let mut created = super::tests::account(status, Role::Student);
+            created.email = active.email.unwrap();
+            let id = created.id;
+            identities.insert(link, id);
+            accounts.insert(normalized, (created, None));
+            Ok(FederatedSignup::Created(id))
         }
 
         async fn mark_email_verified(&self, id: Uuid) -> Result<bool, IdentityStoreError> {
