@@ -66,8 +66,9 @@ pub struct AppState {
     pub(crate) users: Arc<dyn UserService>,
     /// Course use cases, also used by the course guard.
     pub(crate) courses: Arc<dyn CourseService>,
-    /// Fail-open Redis cache for course catalogue reads.
-    #[allow(dead_code)] // Consumed by the course catalogue service.
+    /// Fail-open Redis cache for course catalogue reads. The course service holds
+    /// its own handle for invalidation.
+    #[allow(dead_code)] // Read by the upcoming course search feature.
     pub(crate) course_cache: Arc<CourseCache>,
     /// Prometheus recorder shared by the request middleware and the metrics listener.
     pub(crate) metrics: Metrics,
@@ -296,7 +297,10 @@ pub(crate) mod test_support {
             step_ups,
             refresh_sessions.clone(),
         ));
-        let courses = Arc::new(DefaultCourseService::new(database.clone()));
+        let courses = Arc::new(DefaultCourseService::new(
+            database.clone(),
+            course_cache.clone(),
+        ));
         let metrics = Metrics::new().expect("fixed metric buckets are valid");
         // Effectively unlimited so unrelated router tests are never throttled.
         let rate_limiter = RateLimiter::new(
