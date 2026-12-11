@@ -6,7 +6,7 @@ import { GoogleMark, MicrosoftMark } from "@/components/ui/provider-marks";
 import { ApiError } from "@/lib/api/client";
 import { startOAuth } from "@/lib/auth/api";
 import { PROVIDER_NAMES } from "@/lib/auth/providers";
-import type { OAuthIntent, OAuthProvider } from "@/lib/auth/types";
+import type { OAuthProvider } from "@/lib/auth/types";
 
 import { FormErrorAlert, commonFailure, type FormError } from "./form-errors";
 
@@ -22,15 +22,24 @@ export const navigation = {
   },
 };
 
+/** Starts a plain sign-in and returns the provider's URL. */
+async function startSignIn(provider: OAuthProvider): Promise<string> {
+  return (await startOAuth(provider, "signin")).authorization_url;
+}
+
 /** Props for {@link ProviderButtons}. */
 export interface ProviderButtonsProps {
   providers: OAuthProvider[];
-  /** Defaults to `signin`. */
-  intent?: OAuthIntent;
-  /** Bearer token for `reauthenticate` and `link`. */
-  accessToken?: string | null;
+  /**
+   * Starts the flow on the API and resolves to the provider's URL, or to `null`
+   * when the user is already being sent elsewhere. Defaults to a plain sign-in;
+   * flows that act on an account pass their own authenticated call.
+   */
+  start?: (provider: OAuthProvider) => Promise<string | null>;
   /** Button text; defaults to "Continue with {provider}". */
   label?: (provider: string) => string;
+  /** Called just before the browser leaves for the provider. */
+  onStart?: (provider: OAuthProvider) => void;
 }
 
 function describe(error: unknown, provider: string): FormError {
@@ -60,9 +69,9 @@ function describe(error: unknown, provider: string): FormError {
  */
 export function ProviderButtons({
   providers,
-  intent = "signin",
-  accessToken,
+  start = startSignIn,
   label = (provider) => `Continue with ${provider}`,
+  onStart,
 }: ProviderButtonsProps) {
   const [pending, setPending] = useState<OAuthProvider | null>(null);
   const [error, setError] = useState<FormError | null>(null);
@@ -74,8 +83,10 @@ export function ProviderButtons({
     setPending(provider);
     setError(null);
     try {
-      const { authorization_url } = await startOAuth(provider, intent, accessToken);
-      navigation.assign(authorization_url);
+      const url = await start(provider);
+      if (url === null) return;
+      onStart?.(provider);
+      navigation.assign(url);
     } catch (failure) {
       setError(describe(failure, PROVIDER_NAMES[provider]));
       setPending(null);

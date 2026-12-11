@@ -66,6 +66,13 @@ export interface SessionContextValue {
   restore: () => Promise<SessionUser | null>;
   /** Ends the session on the server and forgets it locally. */
   signOut: () => Promise<void>;
+  /**
+   * Forgets the session locally without calling the API, for when the server
+   * has already ended it (for example after account deletion).
+   */
+  forget: () => void;
+  /** Replaces the signed-in user's details after the server changed them. */
+  updateUser: (user: SessionUser) => void;
 }
 
 const SessionContext = createContext<SessionContextValue | null>(null);
@@ -167,6 +174,15 @@ export function SessionProvider({ children }: { children: ReactNode }) {
     }
   }, [apply]);
 
+  const forget = useCallback(() => {
+    generation.current += 1;
+    apply(null);
+  }, [apply]);
+
+  const updateUser = useCallback((next: SessionUser) => {
+    setUser((current) => (current && current.id === next.id ? next : current));
+  }, []);
+
   // Renew the access token shortly before it expires, after every new token.
   useEffect(() => {
     if (expiresAt === null) return;
@@ -191,8 +207,10 @@ export function SessionProvider({ children }: { children: ReactNode }) {
       signInWithPassword,
       restore,
       signOut,
+      forget,
+      updateUser,
     }),
-    [status, user, signIn, signInWithPassword, restore, signOut],
+    [status, user, signIn, signInWithPassword, restore, signOut, forget, updateUser],
   );
 
   return <SessionContext value={value}>{children}</SessionContext>;
