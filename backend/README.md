@@ -114,6 +114,7 @@ Configuration comes from environment variables. For local Cargo runs, `dotenvy` 
 | `JWT_AUDIENCE` | No | `school-api` | `aud` claim issued and required; same rules as the issuer |
 | `JWT_ACCESS_TOKEN_TTL_SECONDS` | No | `900` | Access-token lifetime, 60 to 3600 seconds |
 | `JWT_CLOCK_SKEW_SECONDS` | No | `30` | Clock-skew allowance for `exp` and `iat` checks, 0 to 120 seconds |
+| `COURSE_JOIN_CODE_KEY` | Yes | — | Base64 of 32 random bytes (`openssl rand -base64 32`) protecting stored join codes; never logged. The published dev key is refused unless `APP_ENV=development`. Changing it makes every existing join code stop working. The mail worker loads the same configuration and needs it too |
 | `COURSE_CACHE_DETAIL_TTL_SECONDS` | No | `300` | Lifetime of a cached course read (1 second to 30 days); also the staleness bound if an invalidation is missed |
 | `COURSE_CACHE_LIST_TTL_SECONDS` | No | `60` | Lifetime of a cached catalogue page; must not exceed the detail TTL |
 | `COURSE_CACHE_NEGATIVE_TTL_SECONDS` | No | `30` | Lifetime of a cached "course not found"; must not exceed the detail TTL |
@@ -135,6 +136,7 @@ Configuration comes from environment variables. For local Cargo runs, `dotenvy` 
 | `RATE_LIMIT_AUTH_REFRESH_IP_CAPACITY` / `_REFILL_PER_MINUTE` | No | `120` / `120` | Per-IP limit for refresh, logout and logout-all; may not exceed the general limit |
 | `RATE_LIMIT_AUTH_RECOVERY_IP_CAPACITY` / `_REFILL_PER_MINUTE` | No | `10` / `10` | Per-IP limit for verify-email, resend-verification, forgot-password and reset-password; may not exceed the general limit |
 | `RATE_LIMIT_AUTH_EMAIL_CAPACITY` / `_REFILL_PER_MINUTE` | No | `3` / `1` | Per-address limit for requests that send email (resend-verification, forgot-password) |
+| `RATE_LIMIT_COURSE_JOIN_CAPACITY` / `_REFILL_PER_MINUTE` | No | `10` / `5` | Per-user limit for redeeming course join codes |
 | `RATE_LIMIT_FALLBACK_MAX_ENTRIES` | No | `10000` | Cap on in-process buckets used while Redis is down |
 | `TRUSTED_PROXY_CIDRS` | No | empty | Proxy IPs/CIDRs whose `X-Forwarded-For` is trusted; empty trusts no header |
 | `METRICS_ENABLED` | No | `true` | Start the Prometheus metrics listener |
@@ -178,7 +180,9 @@ Code: `crates/api/src/middleware/rate_limit/`. Each client IP (and, on auth rout
   | `auth_email` | normalised address | 3 burst, 1/min | resend-verification, forgot-password (on top of the outbox's per-account cooldown) |
   | `auth_refresh` | IP | 120 burst, 120/min | refresh, logout, logout-all (as generous as general traffic, because a campus NAT refreshes for many users) |
 
-  Per-IP policies are added with `route_layer(from_fn_with_state(limiter.ip_limit(policy), limit_by_ip))`; per-account policies with `limiter.check_account(&policy, subject)` after the body is validated (extractors consume the body, so a layer cannot see the account). A router test (`features/auth/security_tests.rs`) sends every auth route through a limiter whose Redis is unreachable and requires `503` `rate_limit_unavailable`, so a route added without a fail-closed limit fails CI.
+  Joining a course uses `course_join` (10 burst, 5/min per user id), which also fails closed. It is deliberately not per IP, because a whole class may join from one campus address; `general_ip` still applies, and a join code has 60 random bits.
+
+  Per-IP policies are added with `route_layer(from_fn_with_state(limiter.ip_limit(policy), limit_by_ip))`; per-account policies with `limiter.enforce_account(&policy, subject)` after the body is validated (extractors consume the body, so a layer cannot see the account). A router test (`features/auth/security_tests.rs`) sends every auth route through a limiter whose Redis is unreachable and requires `503` `rate_limit_unavailable`, so a route added without a fail-closed limit fails CI.
 - **Failure policy:** auth policies **fail closed** (`503` `rate_limit_unavailable` with `Retry-After`) when Redis errors or times out; this is not configurable and is never silent. The general policy degrades to a bounded in-process limiter (`RATE_LIMIT_FALLBACK_MAX_ENTRIES`; each replica enforces independently, so the cluster-wide limit is looser during an outage). When the table is full, new subjects are refused rather than evicting existing buckets, so a key flood cannot reset limits. Outages log at most one warning per 10 seconds.
 - **Trusted client IP:** the TCP peer is used by default. `X-Forwarded-For` is read only when the peer is in `TRUSTED_PROXY_CIDRS`, and then from the right: trusted hops are skipped and the first untrusted address is the client. Entries to its left are client-controlled and ignored. Malformed, oversized (over 2 KiB) or long (over 32 hops) headers fall back to the peer, which shares the proxy's bucket (strict). `X-Real-IP` and `Forwarded` are never read. IPv6 clients are bucketed per /64 and IPv4-mapped addresses are unwrapped. **Leave `TRUSTED_PROXY_CIDRS` empty unless every request reaches the API through proxies you control** and that overwrite or append to `X-Forwarded-For`; otherwise clients can spoof their address. If the proxy hides client addresses entirely, all traffic shares one bucket.
 - **Metrics:** `rate_limit_decisions_total{policy,outcome}`, `rate_limiter_redis_errors_total{kind}` and `rate_limiter_redis_duration_seconds`. See below.
@@ -495,7 +499,27 @@ Routes live in `crates/api/src/features/courses/` and are mounted below `/api/co
 - Archiving keeps every membership and all coursework, and members can still read the course. It only stops changes.
 - The status and version checks run again under the course row lock, so concurrent requests cannot both succeed.
 
-Each successful change emits an `audit` log event (`course_created`, `course_updated`, `course_published`, `course_archived`) with the caller and course ids, and invalidates the [course catalogue cache](#course-catalogue-cache).
+**Join codes** are how students get into a course. A course has at most one live code, and only while it is `PUBLISHED`. All three endpoints need a manager of the course.
+
+- **`GET /api/courses/{id}/join-code`** returns `{"join_code": {"code", "state", "expires_at", "created_at"}}`, or `{"join_code": null}` when joining is disabled. `state` is `active`, `expired`, or `unusable` (with `code: null`) when `COURSE_JOIN_CODE_KEY` has changed since the code was created.
+- **`POST /api/courses/{id}/join-code`** creates a code and returns `201` with the same body. Any previous code stops working at once. Codes are never created automatically. Body: `{"expires_at"}`, an RFC 3339 time at most 365 days away; omitted means 30 days, and `null` means the code does not expire. `{}` is a valid body. `409` `course_not_published` for a draft, `409` `course_archived` for an archived course.
+- **`DELETE /api/courses/{id}/join-code`** disables joining. `204`, also when there is no code. Existing members stay.
+- Archiving a course deletes its code in the same transaction. Restoring the course does not bring it back.
+
+**`POST /api/courses/join`** joins a course. Any signed-in user may call it, including one whose email address is not verified yet.
+
+- Body: `{"code"}`. Letter case, spaces and hyphens do not matter, and `O` is read as `0`, `I` and `L` as `1`.
+- `201` with `Location` and `{"course_id", "role": "STUDENT", "already_member": false}` for a new member. A caller who already is a member gets `200` with `already_member: true` and keeps their role, so retrying is safe.
+- `404` `invalid_join_code` for **every** unusable code: unknown, mistyped, replaced, disabled or expired, or the course is not published. The reason is never disclosed.
+- `429` over the per-user limit and `503` `rate_limit_unavailable` when Redis is down, so codes cannot be guessed during an outage. Failed and successful attempts both count.
+
+**How codes are stored.** A code is 12 characters of Crockford base32 (60 random bits), shown as `XXXX-XXXX-XXXX`. MySQL never holds it in clear text: `course_join_codes` has an HMAC-SHA-256 digest for lookup, and the code under AES-256-GCM, bound to its course, so instructors can read it again. Both keys are derived from `COURSE_JOIN_CODE_KEY`, so a copy of the database alone reveals no code.
+
+**Concurrency.** A redemption locks the course row shared and then reads the code again with a lock, so it cannot slip past a concurrent replacement, disabling or archiving. The membership primary key decides concurrent redemptions by one user. A generated code that collides, and a redemption that MySQL picks as a deadlock victim, are retried at most three times in total.
+
+Joining emits `course_joined` or `join_code_rejected` audit events, and managing codes emits `join_code_created` and `join_code_disabled`. Events carry ids only, never the code.
+
+Each successful course change emits an `audit` log event (`course_created`, `course_updated`, `course_published`, `course_archived`) with the caller and course ids, and invalidates the [course catalogue cache](#course-catalogue-cache).
 
 ### Authorization
 
@@ -706,6 +730,21 @@ Indexes: `idx_courses_owner_status (owner_user_id, status, created_at)` serves "
 
 **Future extensions.** Application deadlines, seat capacity, and enrollment policy are intentionally absent from the initial LMS. If they are needed, add them through a forward migration, either as nullable columns or a separate enrollment-policy table, and do not revive the legacy application workflow.
 
+### Course join code schema
+
+`course_join_codes` holds the live join code of a course (see [Course API](#course-api)).
+
+| Column | Type | Rules |
+| --- | --- | --- |
+| `course_id` | `BINARY(16)` | Primary key, so a course has at most one code; FK → `courses.id`, `RESTRICT` |
+| `code_digest` | `BINARY(32)` | HMAC-SHA-256 of the code; unique (`uq_course_join_codes_digest`) |
+| `nonce`, `ciphertext` | `BINARY(12)`, `VARBINARY(64)` | The code under AES-256-GCM, with the course id as associated data |
+| `expires_at` | `DATETIME(6)` | `NULL` means the code does not expire |
+| `created_by_user_id` | `BINARY(16)` | The manager who created it; FK → `users.id`, `RESTRICT` |
+| `created_at` | `DATETIME(6)` | When it was created or last replaced |
+
+Replacing a code overwrites the row, and disabling or archiving deletes it, so no history of old codes is kept. The audit log records who did what.
+
 ### Course membership schema
 
 `course_memberships` records who belongs to a course and in what role. It replaces the legacy `applications` and `application_reviews` tables.
@@ -779,7 +818,7 @@ bash scripts/test-migrations.sh
 - **TLS everywhere.** Serve the API and frontend over HTTPS and set `HTTP_HTTPS_ENABLED=true` for HSTS. Keep `AUTH_REFRESH_COOKIE_SECURE=true` (it can only be turned off in development). Use `SMTP_TLS=starttls` or `tls`, and `rediss://` and `DATABASE_TLS_MODE=verify_identity` for datastores.
 - **CORS.** `CORS_ALLOWED_ORIGINS` lists the exact frontend origin(s), with `CORS_ALLOW_CREDENTIALS=true`. Wildcards are rejected. The frontend and API must share a registrable domain (for example `app.` and `api.` subdomains), because the refresh cookie is `SameSite=Strict`.
 - **Trusted proxies.** Set `TRUSTED_PROXY_CIDRS` to exactly the load balancers and reverse proxies in front of the API, and nothing else. Otherwise every client shares the proxy's rate-limit bucket, or clients can spoof `X-Forwarded-For`.
-- **Keys and secrets.** Generate a fresh `JWT_SIGNING_KEY` (the published development key is refused outside development) and keep `SMTP_PASSWORD`, `OAUTH_*_CLIENT_SECRET` and `METRICS_BEARER_TOKEN` in a secret store, never in `.env` files checked into Git.
+- **Keys and secrets.** Generate a fresh `JWT_SIGNING_KEY` and `COURSE_JOIN_CODE_KEY` (the published development keys are refused outside development) and keep both, along with `SMTP_PASSWORD`, `OAUTH_*_CLIENT_SECRET` and `METRICS_BEARER_TOKEN` in a secret store, never in `.env` files checked into Git.
 - **Providers.** Register `https://<api>/api/auth/oauth/google/callback` and `https://<api>/api/auth/oauth/microsoft/callback` exactly, set `FRONTEND_BASE_URL`, and list the same providers in the frontend's `NEXT_PUBLIC_OAUTH_PROVIDERS`. Register the Microsoft application for "Accounts in any organizational directory and personal Microsoft accounts". Enable the `auth_time` claim at both providers (Google: "Session age claims"; Microsoft: an ID token optional claim), or accounts without a password cannot delete themselves or change sign-in methods.
 - **Mail.** Point `SMTP_*` at a real provider with SPF, DKIM and DMARC for the `MAIL_FROM` domain. Run at least one `backend-api worker` replica, and alert on the dead-letter stream (`XLEN app:v1:mail_dead_letter:stream`).
 - **Redis.** Auth data (sessions, email tokens, step-up markers, OAuth transactions, the mail outbox) needs `noeviction` and AOF; see [docs/redis-operations.md](docs/redis-operations.md).

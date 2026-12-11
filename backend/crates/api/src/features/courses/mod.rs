@@ -45,6 +45,9 @@
 //! - `PATCH /{course_id}`, `POST /{course_id}/publish` and
 //!   `POST /{course_id}/archive` edit a course and move it through its lifecycle
 //!   (COURSE-BE-03).
+//! - `GET`, `POST` and `DELETE /{course_id}/join-code` read, replace and disable
+//!   the [join code](crate::features::courses::join_code) (ENROL-BE-03).
+//! - `POST /join` redeems a join code (ENROL-BE-03).
 
 // `require_member` and `require_student` wait for the membership, content and
 // submission features.
@@ -57,6 +60,7 @@ mod dto;
 #[allow(dead_code, unused_imports)]
 pub(crate) mod entities;
 mod handlers;
+pub(crate) mod join_code;
 #[allow(dead_code, unused_imports)]
 mod membership;
 #[allow(dead_code, unused_imports)]
@@ -87,10 +91,17 @@ pub(crate) fn router() -> Router<AppState> {
     Router::new()
         .route("/", post(handlers::create))
         .route("/mine", get(handlers::my_courses))
+        .route("/join", post(handlers::join))
         .route(
             "/{course_id}",
             get(handlers::course).patch(handlers::update),
         )
         .route("/{course_id}/publish", post(handlers::publish))
         .route("/{course_id}/archive", post(handlers::archive))
+        .route(
+            "/{course_id}/join-code",
+            get(handlers::join_code)
+                .post(handlers::create_join_code)
+                .delete(handlers::disable_join_code),
+        )
 }

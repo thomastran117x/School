@@ -34,6 +34,10 @@ const DEV_JWT_PUBLIC_KEY: [u8; 32] = [
     0x06, 0x59, 0xe7, 0x0b, 0x96, 0x08, 0xd9, 0x10, 0x15, 0x13, 0x70, 0x63, 0x1e, 0x9f, 0x11, 0x91,
     0x34, 0x82, 0x77, 0x83, 0xf3, 0xee, 0x4b, 0xcf, 0x3b, 0x5b, 0xdd, 0x45, 0x9c, 0x7d, 0x93, 0x6f,
 ];
+/// The development join-code key published in `.env.example` and `compose.yaml`.
+/// Anyone can decrypt join codes with it, so it is refused outside
+/// [`Environment::Development`].
+const DEV_JOIN_CODE_KEY: [u8; 32] = *b"school-dev-only-join-code-key-v1";
 
 #[derive(Clone)]
 /// Validated settings for the complete API process.
@@ -52,9 +56,9 @@ pub struct Settings {
     pub auth: AuthSettings,
     /// Access-token (JWT) issuance and verification settings.
     pub jwt: JwtSettings,
+    /// Secret that protects stored course join codes.
+    pub join_codes: JoinCodeSettings,
     /// Course catalogue cache lifetimes.
-    // Consumed once the catalogue read service constructs its `CourseCache`.
-    #[allow(dead_code)]
     pub course_cache: CourseCacheSettings,
     /// Maximum duration allowed for each dependency readiness probe.
     pub health_check_timeout: Duration,
@@ -238,6 +242,8 @@ pub struct RateLimitSettings {
     pub auth_recovery_ip: BucketSettings,
     /// Per-address limit for requests that send email (resend, forgot).
     pub auth_email: BucketSettings,
+    /// Per-user limit for redeeming course join codes.
+    pub course_join: BucketSettings,
     /// Maximum buckets held by the in-process fallback while Redis is down.
     pub fallback_max_entries: usize,
 }
@@ -271,6 +277,10 @@ impl Default for RateLimitSettings {
             auth_email: BucketSettings {
                 capacity: 3,
                 refill_per_minute: 1,
+            },
+            course_join: BucketSettings {
+                capacity: 10,
+                refill_per_minute: 5,
             },
             fallback_max_entries: 10_000,
         }
@@ -557,6 +567,33 @@ pub struct DatabaseSettings {
     pub tls_ca_path: Option<PathBuf>,
 }
 
+#[derive(Clone, PartialEq, Eq)]
+/// Secret that protects stored course join codes.
+///
+/// Its `Debug` output redacts the key.
+pub struct JoinCodeSettings {
+    key: [u8; 32],
+}
+
+impl JoinCodeSettings {
+    /// Wraps a 256-bit key.
+    pub fn from_key(key: [u8; 32]) -> Self {
+        Self { key }
+    }
+
+    /// The raw key, from which the lookup and encryption keys are derived. Never
+    /// log it.
+    pub fn key(&self) -> &[u8; 32] {
+        &self.key
+    }
+}
+
+impl std::fmt::Debug for JoinCodeSettings {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("JoinCodeSettings([REDACTED])")
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 /// TLS policy used by the MySQL client.
 pub enum DatabaseTlsMode {
@@ -682,6 +719,7 @@ impl Settings {
             "OPENSEARCH_URL" => Some("http://localhost:9200".to_owned()),
             "JWT_SIGNING_KEY_ID" => Some(test_keys::PRIMARY_KID.to_owned()),
             "JWT_SIGNING_KEY" => Some(test_keys::PRIMARY_PRIVATE.to_owned()),
+            "COURSE_JOIN_CODE_KEY" => Some(BASE64.encode([7_u8; 32])),
             _ => None,
         })
         .expect("fixed test settings are valid")
@@ -785,6 +823,7 @@ impl Settings {
 
         let environment: Environment = parse(&get, "APP_ENV", "production")?;
         let jwt = jwt_settings(&get, environment)?;
+        let join_codes = join_code_settings(&get, environment)?;
         let refresh_cookie_secure = parse_bool(&get, "AUTH_REFRESH_COOKIE_SECURE", "true")?;
         if !refresh_cookie_secure && environment != Environment::Development {
             return Err(ConfigError::InsecureRefreshCookieOutsideDevelopment);
@@ -821,6 +860,7 @@ impl Settings {
                 refresh_cookie_secure,
             },
             jwt,
+            join_codes,
             course_cache,
             health_check_timeout: Duration::from_millis(health_check_timeout_ms),
             shutdown_timeout,
@@ -879,6 +919,23 @@ impl Settings {
             }
         })
     }
+}
+
+/// Loads the join-code key: base64 of exactly 32 bytes, and not the published
+/// development key outside development.
+fn join_code_settings(
+    get: &impl Fn(&str) -> Option<String>,
+    environment: Environment,
+) -> Result<JoinCodeSettings, ConfigError> {
+    let key: [u8; 32] = BASE64
+        .decode(required(get, "COURSE_JOIN_CODE_KEY")?.trim())
+        .ok()
+        .and_then(|bytes| bytes.try_into().ok())
+        .ok_or(ConfigError::InvalidJoinCodeKey)?;
+    if key == DEV_JOIN_CODE_KEY && environment != Environment::Development {
+        return Err(ConfigError::DevJoinCodeKeyOutsideDevelopment);
+    }
+    Ok(JoinCodeSettings::from_key(key))
 }
 
 /// Loads and validates access-token settings.
@@ -1083,6 +1140,11 @@ fn rate_limit_settings(
         "RATE_LIMIT_AUTH_EMAIL_REFILL_PER_MINUTE",
         defaults.auth_email,
     )?;
+    let course_join = bucket(
+        "RATE_LIMIT_COURSE_JOIN_CAPACITY",
+        "RATE_LIMIT_COURSE_JOIN_REFILL_PER_MINUTE",
+        defaults.course_join,
+    )?;
     for ip_policy in [&auth_ip, &auth_refresh, &auth_recovery_ip] {
         if ip_policy.capacity > general_ip.capacity
             || ip_policy.refill_per_minute > general_ip.refill_per_minute
@@ -1114,6 +1176,7 @@ fn rate_limit_settings(
         auth_refresh,
         auth_recovery_ip,
         auth_email,
+        course_join,
         fallback_max_entries,
     })
 }
@@ -1597,6 +1660,14 @@ pub enum ConfigError {
         "the published development JWT key may only be used with APP_ENV=development; generate a new key"
     )]
     DevJwtKeyOutsideDevelopment,
+    /// The join-code key was not base64 of 32 bytes.
+    #[error("COURSE_JOIN_CODE_KEY must be the base64 encoding of exactly 32 random bytes")]
+    InvalidJoinCodeKey,
+    /// The published development join-code key was configured outside development.
+    #[error(
+        "the published development join-code key may only be used with APP_ENV=development; generate a new key"
+    )]
+    DevJoinCodeKeyOutsideDevelopment,
     /// `AUTH_REFRESH_COOKIE_SECURE=false` was configured outside development.
     #[error("AUTH_REFRESH_COOKIE_SECURE may only be false with APP_ENV=development")]
     InsecureRefreshCookieOutsideDevelopment,
@@ -1681,7 +1752,52 @@ mod tests {
             ("OPENSEARCH_URL", "http://localhost:9200"),
             ("JWT_SIGNING_KEY_ID", test_keys::PRIMARY_KID),
             ("JWT_SIGNING_KEY", test_keys::PRIMARY_PRIVATE),
+            ("COURSE_JOIN_CODE_KEY", JOIN_CODE_KEY),
         ]
+    }
+
+    /// Base64 of 32 bytes of `0x07`.
+    const JOIN_CODE_KEY: &str = "BwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwc=";
+
+    #[test]
+    fn the_join_code_key_is_required_sized_redacted_and_never_the_published_one() {
+        let with = |key: Option<&str>, environment: &str| {
+            let mut values: Vec<(&str, &str)> = required_values();
+            values.retain(|(name, _)| *name != "COURSE_JOIN_CODE_KEY");
+            values.push(("APP_ENV", environment));
+            if let Some(key) = key {
+                values.push(("COURSE_JOIN_CODE_KEY", key));
+            }
+            settings(&values).map(|settings| settings.join_codes)
+        };
+        let loaded = with(Some(JOIN_CODE_KEY), "production").unwrap();
+        assert_eq!(loaded.key(), &[7; 32]);
+        assert_eq!(format!("{loaded:?}"), "JoinCodeSettings([REDACTED])");
+
+        assert_eq!(
+            with(None, "production").err(),
+            Some(ConfigError::Missing("COURSE_JOIN_CODE_KEY"))
+        );
+        for bad in ["not base64!", "c2hvcnQ=", &BASE64.encode([1_u8; 33])] {
+            let error = with(Some(bad), "production").err().unwrap();
+            assert_eq!(error, ConfigError::InvalidJoinCodeKey);
+            assert!(!error.to_string().contains(bad));
+        }
+
+        let published = BASE64.encode(DEV_JOIN_CODE_KEY);
+        for environment in ["production", "staging"] {
+            assert_eq!(
+                with(Some(&published), environment).err(),
+                Some(ConfigError::DevJoinCodeKeyOutsideDevelopment)
+            );
+        }
+        assert!(with(Some(&published), "development").is_ok());
+        for file in [
+            include_str!("../../../.env.example"),
+            include_str!("../../../compose.yaml"),
+        ] {
+            assert!(file.contains(&published), "the published key must be known");
+        }
     }
 
     #[test]
@@ -2593,6 +2709,8 @@ mod tests {
         assert_eq!(loaded.auth_recovery_ip.capacity, 10);
         assert_eq!(loaded.auth_email.capacity, 3);
         assert_eq!(loaded.auth_email.refill_per_minute, 1);
+        assert_eq!(loaded.course_join.capacity, 10);
+        assert_eq!(loaded.course_join.refill_per_minute, 5);
 
         let custom = with(&[
             ("RATE_LIMIT_AUTH_EMAIL_CAPACITY", "2"),

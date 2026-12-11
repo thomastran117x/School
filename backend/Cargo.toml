@@ -9,6 +9,8 @@ rust-version = "1.92"
 license = "MIT"
 
 [workspace.dependencies]
+# AES-256-GCM for course join codes (RustCrypto, pure Rust).
+aes-gcm = { version = "0.10", default-features = false, features = ["aes", "alloc"] }
 anyhow = "1.0"
 # Argon2id password hashing (RustCrypto); the 0.5 line pairs with rand_core 0.6 used by `rand`.
 argon2 = { version = "0.5", features = ["std"] }
@@ -19,6 +21,8 @@ base64 = "0.22"
 cookie = "0.18"
 dotenvy = "0.15"
 ed25519-dalek = { version = "2.1", features = ["pkcs8"] }
+# HMAC-SHA-256 for join-code lookup; the 0.12 line pairs with `sha2` 0.10.
+hmac = "0.12"
 http-body-util = "0.1"
 # Pinned to 11.1 (released 2026-09-16); `rust_crypto` is the pure-Rust backend (no C toolchain).
 jsonwebtoken = { version = "11.1", default-features = false, features = ["rust_crypto"] }

@@ -202,7 +202,9 @@ pub(crate) mod test_support {
                 service::DefaultAuthService,
                 step_up::{DefaultStepUpService, RedisStepUpStore},
             },
-            courses::{cache::CourseCache, service::DefaultCourseService},
+            courses::{
+                cache::CourseCache, join_code::JoinCodeCipher, service::DefaultCourseService,
+            },
             health::{DependencyState, DependencyStatuses, HealthService, ReadinessReport},
             mail::outbox::RedisMailOutbox,
             users::service::DefaultUserService,
@@ -300,6 +302,7 @@ pub(crate) mod test_support {
         let courses = Arc::new(DefaultCourseService::new(
             database.clone(),
             course_cache.clone(),
+            JoinCodeCipher::new(&settings.join_codes),
         ));
         let metrics = Metrics::new().expect("fixed metric buckets are valid");
         // Effectively unlimited so unrelated router tests are never throttled.

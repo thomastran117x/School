@@ -9,6 +9,9 @@
 //!   its lifecycle. Both increment `courses.version`.
 //! - [`change_member_role`] and [`remove_member`] refuse to demote or remove the
 //!   owner.
+//! - [`put_join_code`], [`delete_join_code`] and [`redeem_join_code`] manage the
+//!   one live join code of a course and the memberships it creates. Archiving a
+//!   course deletes its code, so restoring it never reopens an old one.
 //! - [`transfer_ownership`] makes the new owner an instructor before switching
 //!   `courses.owner_user_id`; the previous owner stays an instructor.
 //!
@@ -38,7 +41,8 @@ use thiserror::Error;
 
 use super::{
     CourseChanges, CourseStatus, NewCourse,
-    entities::{course, course_membership},
+    entities::{course, course_join_code, course_membership},
+    join_code::SealedCode,
     membership::{CourseRole, NewCourseMembership},
     models::now_utc,
     page::{Cursor, Page, PageRequest},
@@ -83,6 +87,16 @@ pub enum MembershipError {
     /// The course cannot move from its current state to the requested one.
     #[error("the course cannot move to the requested state")]
     InvalidTransition,
+    /// Join codes exist only for published courses.
+    #[error("the course is not published")]
+    CourseNotPublished,
+    /// Another course already uses the generated join code; generate another.
+    #[error("the join code is already in use")]
+    JoinCodeTaken,
+    /// The join code is unknown, replaced, disabled or expired, or its course does
+    /// not accept joins.
+    #[error("the join code is not valid")]
+    InvalidJoinCode,
 }
 
 /// Maps unique and foreign-key violations to domain errors; anything else stays a `DbErr`.
@@ -250,8 +264,207 @@ where
         return abort(txn, Ok(Err(MembershipError::InvalidTransition))).await;
     };
     let course = update.update(&txn).await?;
+    if target == CourseStatus::Archived {
+        clear_join_code(&txn, course_id).await?;
+    }
     txn.commit().await?;
     Ok(Ok(course))
+}
+
+/// Deletes the join code of a course whose row the transaction has locked.
+///
+/// Looks before deleting: in InnoDB, deleting a missing row would lock the gap
+/// around it and could block or deadlock writes for other courses.
+async fn clear_join_code(txn: &DatabaseTransaction, course_id: Uuid) -> Result<(), DbErr> {
+    let code = course_join_code::Entity::find_by_id(course_id)
+        .one(txn)
+        .await?;
+    if code.is_some() {
+        course_join_code::Entity::delete_by_id(course_id)
+            .exec(txn)
+            .await?;
+    }
+    Ok(())
+}
+
+/// Reads the live join code of a course, if any.
+///
+/// # Errors
+///
+/// Returns the `DbErr` when the query fails.
+pub async fn join_code<C>(db: &C, course_id: Uuid) -> Result<Option<course_join_code::Model>, DbErr>
+where
+    C: ConnectionTrait,
+{
+    course_join_code::Entity::find_by_id(course_id)
+        .one(db)
+        .await
+}
+
+/// Makes `sealed` the only join code of a published course, replacing any other.
+///
+/// # Errors
+///
+/// Domain: [`MembershipError::CourseNotFound`],
+/// [`MembershipError::CourseNotPublished`], [`MembershipError::CourseArchived`], or
+/// [`MembershipError::JoinCodeTaken`] when another course has this code.
+pub async fn put_join_code<C>(
+    db: &C,
+    course_id: Uuid,
+    sealed: SealedCode,
+    expires_at: Option<DateTime>,
+    actor: Uuid,
+) -> StoreResult<course_join_code::Model>
+where
+    C: TransactionTrait,
+{
+    let txn = db.begin().await?;
+    let Some(course) = lock_course(&txn, course_id).await? else {
+        return abort(txn, Ok(Err(MembershipError::CourseNotFound))).await;
+    };
+    match course.status {
+        CourseStatus::Published => {}
+        CourseStatus::Draft => {
+            return abort(txn, Ok(Err(MembershipError::CourseNotPublished))).await;
+        }
+        CourseStatus::Archived => {
+            return abort(txn, Ok(Err(MembershipError::CourseArchived))).await;
+        }
+    }
+    let exists = course_join_code::Entity::find_by_id(course_id)
+        .one(&txn)
+        .await?
+        .is_some();
+    let code = course_join_code::ActiveModel {
+        course_id: Set(course_id),
+        code_digest: Set(sealed.digest),
+        nonce: Set(sealed.nonce),
+        ciphertext: Set(sealed.ciphertext),
+        expires_at: Set(expires_at),
+        created_by_user_id: Set(actor),
+        created_at: Set(now_utc()),
+    };
+    let written = if exists {
+        code.update(&txn).await
+    } else {
+        code.insert(&txn).await
+    };
+    match written {
+        Ok(code) => {
+            txn.commit().await?;
+            Ok(Ok(code))
+        }
+        Err(error) => {
+            let outcome = classify(
+                error,
+                MembershipError::JoinCodeTaken,
+                MembershipError::UnknownUser,
+            );
+            abort(txn, outcome).await
+        }
+    }
+}
+
+/// Deletes the join code of a course. Succeeds when there is none.
+///
+/// # Errors
+///
+/// Domain: [`MembershipError::CourseNotFound`].
+pub async fn delete_join_code<C>(db: &C, course_id: Uuid) -> StoreResult<()>
+where
+    C: TransactionTrait,
+{
+    let txn = db.begin().await?;
+    if lock_course(&txn, course_id).await?.is_none() {
+        return abort(txn, Ok(Err(MembershipError::CourseNotFound))).await;
+    }
+    clear_join_code(&txn, course_id).await?;
+    txn.commit().await?;
+    Ok(Ok(()))
+}
+
+/// Result of redeeming a valid join code.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Redemption {
+    /// The course the code opens.
+    pub course_id: Uuid,
+    /// The user's role: `STUDENT` for a new member, unchanged for an existing one.
+    pub role: CourseRole,
+    /// Whether this call created the membership.
+    pub joined: bool,
+}
+
+/// Makes `user_id` a student of the course whose live join code has `digest`.
+///
+/// A user who is already a member keeps their role. The course row is locked
+/// shared and the code is then read again with a lock, so a redemption cannot slip
+/// past a concurrent replacement, disabling or archiving of the code. The
+/// membership primary key decides concurrent redemptions by one user.
+///
+/// # Errors
+///
+/// Domain: [`MembershipError::InvalidJoinCode`] whatever the reason.
+pub async fn redeem_join_code<C>(db: &C, digest: Vec<u8>, user_id: Uuid) -> StoreResult<Redemption>
+where
+    C: ConnectionTrait + TransactionTrait,
+{
+    let found = course_join_code::Entity::find()
+        .filter(course_join_code::Column::CodeDigest.eq(digest.clone()))
+        .one(db)
+        .await?;
+    let Some(course_id) = found.map(|code| code.course_id) else {
+        return Ok(Err(MembershipError::InvalidJoinCode));
+    };
+
+    let txn = db.begin().await?;
+    let course = course::Entity::find_by_id(course_id)
+        .lock_shared()
+        .one(&txn)
+        .await?;
+    let code = course_join_code::Entity::find_by_id(course_id)
+        .lock_shared()
+        .one(&txn)
+        .await?;
+    let now = now_utc();
+    let accepted = course.is_some_and(|course| course.status == CourseStatus::Published)
+        && code.is_some_and(|code| {
+            code.code_digest == digest && code.expires_at.is_none_or(|expiry| expiry > now)
+        });
+    if !accepted {
+        return abort(txn, Ok(Err(MembershipError::InvalidJoinCode))).await;
+    }
+    if let Some(role) = member_role(&txn, course_id, user_id).await? {
+        return abort(
+            txn,
+            Ok(Ok(Redemption {
+                course_id,
+                role,
+                joined: false,
+            })),
+        )
+        .await;
+    }
+    match add_member(&txn, course_id, user_id, CourseRole::Student).await? {
+        Ok(membership) => {
+            txn.commit().await?;
+            Ok(Ok(Redemption {
+                course_id,
+                role: membership.role,
+                joined: true,
+            }))
+        }
+        Err(MembershipError::AlreadyMember) => {
+            // A concurrent redemption by the same user won.
+            txn.rollback().await?;
+            let role = member_role(db, course_id, user_id).await?;
+            Ok(Ok(Redemption {
+                course_id,
+                role: role.unwrap_or(CourseRole::Student),
+                joined: false,
+            }))
+        }
+        Err(refusal) => abort(txn, Ok(Err(refusal))).await,
+    }
 }
 
 /// Adds `user_id` to `course_id` with `role`.
@@ -995,6 +1208,245 @@ mod tests {
                 Box::pin(my_courses(db, user, filter, page))
             })
             .await
+        }
+
+        /// A sealed code whose digest is random, which is all the store looks at.
+        fn sealed() -> SealedCode {
+            SealedCode {
+                digest: [
+                    Uuid::new_v4().as_bytes().as_slice(),
+                    Uuid::new_v4().as_bytes(),
+                ]
+                .concat(),
+                nonce: vec![1; 12],
+                ciphertext: vec![2; 28],
+            }
+        }
+
+        /// Stores a new code for `course` and returns its digest.
+        async fn issue(
+            client: &DatabaseClient,
+            course: Uuid,
+            actor: Uuid,
+            expires_at: Option<DateTime>,
+        ) -> Result<Vec<u8>, MembershipError> {
+            let code = sealed();
+            run(client, move |db| {
+                Box::pin(put_join_code(db, course, code, expires_at, actor))
+            })
+            .await
+            .map(|code| code.code_digest)
+        }
+
+        async fn redeem(
+            client: &DatabaseClient,
+            digest: &[u8],
+            user: Uuid,
+        ) -> Result<Redemption, MembershipError> {
+            let digest = digest.to_vec();
+            run(client, move |db| {
+                Box::pin(redeem_join_code(db, digest, user))
+            })
+            .await
+        }
+
+        /// A published course and its owner.
+        async fn published_course(client: &DatabaseClient) -> (Uuid, Uuid) {
+            let owner = new_user(client).await;
+            let id = new_course(client, owner).await.id;
+            set_status(client, id, CourseStatus::Published)
+                .await
+                .unwrap();
+            (id, owner)
+        }
+
+        fn in_seconds(seconds: i64) -> Option<DateTime> {
+            let at = now_utc().and_utc().timestamp() + seconds;
+            sea_orm::prelude::ChronoDateTimeUtc::from_timestamp(at, 0).map(|at| at.naive_utc())
+        }
+
+        #[tokio::test(flavor = "multi_thread")]
+        #[ignore = "requires the integration-test MySQL service"]
+        async fn redeeming_a_code_enrols_once_and_keeps_existing_roles() {
+            let client = client().await;
+            let (id, owner) = published_course(&client).await;
+            let student = new_user(&client).await;
+            let code = issue(&client, id, owner, in_seconds(60)).await.unwrap();
+
+            let first = redeem(&client, &code, student).await.unwrap();
+            let expected = Redemption {
+                course_id: id,
+                role: CourseRole::Student,
+                joined: true,
+            };
+            assert_eq!(first, expected);
+            let again = redeem(&client, &code, student).await.unwrap();
+            assert_eq!(
+                again,
+                Redemption {
+                    joined: false,
+                    ..expected
+                }
+            );
+            let by_owner = redeem(&client, &code, owner).await.unwrap();
+            assert_eq!(
+                (by_owner.role, by_owner.joined),
+                (CourseRole::Instructor, false),
+                "an instructor is never demoted by a join code"
+            );
+            assert_eq!(memberships_of(&client, id).await, 2);
+        }
+
+        #[tokio::test(flavor = "multi_thread")]
+        #[ignore = "requires the integration-test MySQL service"]
+        async fn replaced_disabled_expired_and_unknown_codes_are_refused() {
+            let client = client().await;
+            let (id, owner) = published_course(&client).await;
+            let student = new_user(&client).await;
+            let refused = Err(MembershipError::InvalidJoinCode);
+
+            let old = issue(&client, id, owner, None).await.unwrap();
+            let new = issue(&client, id, owner, None).await.unwrap();
+            assert_eq!(redeem(&client, &old, student).await, refused);
+            assert_eq!(redeem(&client, &[0; 32], student).await, refused);
+
+            let expired = issue(&client, id, owner, in_seconds(-1)).await.unwrap();
+            assert_eq!(redeem(&client, &expired, student).await, refused);
+            assert_eq!(redeem(&client, &new, student).await, refused);
+
+            let disabled = issue(&client, id, owner, None).await.unwrap();
+            for _ in 0..2 {
+                run(&client, move |db| Box::pin(delete_join_code(db, id)))
+                    .await
+                    .expect("disabling is idempotent");
+            }
+            assert_eq!(redeem(&client, &disabled, student).await, refused);
+            assert_eq!(memberships_of(&client, id).await, 1);
+        }
+
+        #[tokio::test(flavor = "multi_thread")]
+        #[ignore = "requires the integration-test MySQL service"]
+        async fn codes_exist_only_while_the_course_is_published() {
+            let client = client().await;
+            let owner = new_user(&client).await;
+            let student = new_user(&client).await;
+            let id = new_course(&client, owner).await.id;
+            assert_eq!(
+                issue(&client, id, owner, None).await,
+                Err(MembershipError::CourseNotPublished)
+            );
+            set_status(&client, id, CourseStatus::Published)
+                .await
+                .unwrap();
+            let code = issue(&client, id, owner, None).await.unwrap();
+
+            set_status(&client, id, CourseStatus::Archived)
+                .await
+                .unwrap();
+            assert_eq!(
+                issue(&client, id, owner, None).await,
+                Err(MembershipError::CourseArchived)
+            );
+            let refused = Err(MembershipError::InvalidJoinCode);
+            assert_eq!(redeem(&client, &code, student).await, refused);
+            set_status(&client, id, CourseStatus::Published)
+                .await
+                .unwrap();
+            assert_eq!(
+                redeem(&client, &code, student).await,
+                refused,
+                "restoring a course does not reopen an old code"
+            );
+            let stored = run(&client, move |db| Box::pin(join_code(db, id))).await;
+            assert_eq!(stored, None);
+        }
+
+        #[tokio::test(flavor = "multi_thread")]
+        #[ignore = "requires the integration-test MySQL service"]
+        async fn a_code_belongs_to_one_course() {
+            let client = client().await;
+            let (first, owner) = published_course(&client).await;
+            let (second, other) = published_course(&client).await;
+            let code = sealed();
+            for (course, actor, expected) in [
+                (first, owner, Ok(())),
+                (second, other, Err(MembershipError::JoinCodeTaken)),
+            ] {
+                let code = code.clone();
+                let outcome = run(&client, move |db| {
+                    Box::pin(put_join_code(db, course, code, None, actor))
+                })
+                .await;
+                assert_eq!(outcome.map(|_| ()), expected);
+            }
+        }
+
+        #[tokio::test(flavor = "multi_thread")]
+        #[ignore = "requires the integration-test MySQL service"]
+        async fn concurrent_redemptions_create_one_membership_per_user() {
+            let client = client().await;
+            let (id, owner) = published_course(&client).await;
+            let code = issue(&client, id, owner, None).await.unwrap();
+            let mut users = Vec::new();
+            for _ in 0..4 {
+                users.push(new_user(&client).await);
+            }
+
+            let attempts: Vec<_> = (0..16)
+                .map(|n| {
+                    let (client, code, user) = (client.clone(), code.clone(), users[n % 4]);
+                    tokio::spawn(async move { redeem(&client, &code, user).await })
+                })
+                .collect();
+            let mut joined = 0;
+            for attempt in attempts {
+                let redemption = attempt
+                    .await
+                    .expect("task should not panic")
+                    .expect("the code is valid");
+                assert_eq!(redemption.role, CourseRole::Student);
+                joined += u32::from(redemption.joined);
+            }
+            assert_eq!(joined, 4);
+            assert_eq!(memberships_of(&client, id).await, 5);
+        }
+
+        #[tokio::test(flavor = "multi_thread")]
+        #[ignore = "requires the integration-test MySQL service"]
+        async fn nobody_joins_after_a_racing_archive_commits() {
+            let client = client().await;
+            for _ in 0..10 {
+                let (id, owner) = published_course(&client).await;
+                let student = new_user(&client).await;
+                let code = issue(&client, id, owner, None).await.unwrap();
+                let join = {
+                    let (client, code) = (client.clone(), code.clone());
+                    tokio::spawn(async move { redeem(&client, &code, student).await })
+                };
+                let archive = {
+                    let client = client.clone();
+                    tokio::spawn(
+                        async move { set_status(&client, id, CourseStatus::Archived).await },
+                    )
+                };
+                let joined = join.await.expect("task should not panic");
+                archive.await.expect("task should not panic").unwrap();
+
+                // The race may go either way, but the outcome and the row agree.
+                let role = role_of(&client, id, student).await;
+                match joined {
+                    Ok(_) => assert_eq!(role, Some(CourseRole::Student)),
+                    Err(refusal) => {
+                        assert_eq!(refusal, MembershipError::InvalidJoinCode);
+                        assert_eq!(role, None);
+                    }
+                }
+                let late = new_user(&client).await;
+                assert_eq!(
+                    redeem(&client, &code, late).await,
+                    Err(MembershipError::InvalidJoinCode)
+                );
+            }
         }
 
         #[tokio::test(flavor = "multi_thread")]

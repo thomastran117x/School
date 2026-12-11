@@ -40,6 +40,10 @@ pub enum AppError {
     /// already used or no longer matches the account. Causes are not distinguished.
     #[error("invalid or expired token")]
     InvalidToken,
+    /// A course join code is unknown, replaced, disabled or expired, or its course
+    /// does not accept joins. Causes are not distinguished.
+    #[error("invalid join code")]
+    InvalidJoinCode,
     /// Authentication is missing or invalid.
     #[error("authentication required")]
     Unauthorized,
@@ -151,7 +155,7 @@ impl AppError {
             Self::UnprocessableEntity(_) => StatusCode::UNPROCESSABLE_ENTITY,
             Self::Unauthorized | Self::InvalidCredentials => StatusCode::UNAUTHORIZED,
             Self::Forbidden | Self::ReauthenticationRequired => StatusCode::FORBIDDEN,
-            Self::NotFound => StatusCode::NOT_FOUND,
+            Self::NotFound | Self::InvalidJoinCode => StatusCode::NOT_FOUND,
             Self::MethodNotAllowed => StatusCode::METHOD_NOT_ALLOWED,
             Self::Conflict(_) | Self::ConflictWith { .. } | Self::LastSignInMethod => {
                 StatusCode::CONFLICT
@@ -171,6 +175,7 @@ impl AppError {
             Self::Validation(_) => "validation_error",
             Self::UnprocessableEntity(_) => "validation_failed",
             Self::InvalidToken => "invalid_token",
+            Self::InvalidJoinCode => "invalid_join_code",
             Self::Unauthorized => "unauthorized",
             Self::InvalidCredentials => "invalid_credentials",
             Self::Forbidden => "forbidden",
@@ -195,6 +200,7 @@ impl AppError {
             Self::ConflictWith { message, .. } => message,
             Self::UnprocessableEntity(_) => "request validation failed",
             Self::InvalidToken => "this link is invalid or has expired",
+            Self::InvalidJoinCode => "this join code is invalid, expired or no longer accepted",
             Self::Unauthorized => "authentication required",
             Self::InvalidCredentials => "invalid email or password",
             Self::Forbidden => "forbidden",
@@ -301,6 +307,11 @@ mod tests {
             ),
             (AppError::Forbidden, StatusCode::FORBIDDEN, "forbidden"),
             (AppError::NotFound, StatusCode::NOT_FOUND, "not_found"),
+            (
+                AppError::InvalidJoinCode,
+                StatusCode::NOT_FOUND,
+                "invalid_join_code",
+            ),
             (
                 AppError::MethodNotAllowed,
                 StatusCode::METHOD_NOT_ALLOWED,

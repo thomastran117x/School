@@ -1,6 +1,6 @@
 //! Request and response bodies of the course endpoints.
 
-use sea_orm::prelude::{DateTime, Uuid};
+use sea_orm::prelude::{ChronoDateTimeUtc, ChronoDateTimeWithTimeZone, DateTime, Uuid};
 use serde::{Deserialize, Deserializer, Serialize};
 use validator::{Validate, ValidationError};
 
@@ -8,9 +8,10 @@ use super::{
     CourseChanges, CourseModelError, CourseStatus, NewCourse,
     entities::course,
     membership::CourseRole,
-    models::{valid_code, valid_description, valid_term, valid_title},
+    models::{now_utc, valid_code, valid_description, valid_term, valid_title},
     page::MAX_LIMIT,
-    store::MyCourse,
+    service::LiveJoinCode,
+    store::{MyCourse, Redemption},
 };
 use crate::error::{AppError, FieldError};
 
@@ -157,6 +158,142 @@ impl UpdateCourseRequest {
             self.description,
         )
         .map_err(rejected)
+    }
+}
+
+/// Days a join code works when the request names no expiry.
+const DEFAULT_CODE_DAYS: i64 = 30;
+/// Furthest accepted expiry of a join code, in days.
+const MAX_CODE_DAYS: i64 = 365;
+
+/// `time` moved by whole days.
+fn plus_days(time: DateTime, days: i64) -> Option<DateTime> {
+    let micros = days.checked_mul(24 * 60 * 60 * 1_000_000)?;
+    let micros = time.and_utc().timestamp_micros().checked_add(micros)?;
+    ChronoDateTimeUtc::from_timestamp_micros(micros).map(|at| at.naive_utc())
+}
+
+/// Body of `POST /api/courses/{course_id}/join-code`.
+#[derive(Debug, Deserialize, Validate)]
+#[serde(deny_unknown_fields)]
+pub struct CreateJoinCodeRequest {
+    /// RFC 3339 time at which the code stops working. 30 days from now when
+    /// omitted; `null` for a code that does not expire.
+    #[serde(default, deserialize_with = "clearable")]
+    pub expires_at: Option<Option<String>>,
+}
+
+impl CreateJoinCodeRequest {
+    /// Resolves the requested expiry relative to `now`.
+    ///
+    /// # Errors
+    ///
+    /// `422` unless the time is valid, in the future and at most a year away.
+    pub fn expiry(&self, now: DateTime) -> Result<Option<DateTime>, AppError> {
+        let requested = match &self.expires_at {
+            None => return Ok(plus_days(now, DEFAULT_CODE_DAYS)),
+            Some(None) => return Ok(None),
+            Some(Some(raw)) => raw,
+        };
+        ChronoDateTimeWithTimeZone::parse_from_rfc3339(requested)
+            .ok()
+            .map(|at| at.naive_utc())
+            .filter(|at| *at > now && plus_days(now, MAX_CODE_DAYS).is_some_and(|max| *at <= max))
+            .map(Some)
+            .ok_or_else(|| {
+                AppError::UnprocessableEntity(vec![FieldError {
+                    field: "expires_at".to_owned(),
+                    code: "invalid".to_owned(),
+                    message: "must be an RFC 3339 time in the future, at most 365 days away"
+                        .to_owned(),
+                }])
+            })
+    }
+}
+
+/// Whether a join code can be redeemed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum JoinCodeState {
+    /// The code works.
+    Active,
+    /// The code has passed its expiry.
+    Expired,
+    /// The server's secret changed since the code was created; create a new one.
+    Unusable,
+}
+
+/// A join code, shown only to managers of its course.
+#[derive(Serialize)]
+pub struct JoinCodeResponse {
+    /// The code, formatted `XXXX-XXXX-XXXX`; `null` when it is unusable.
+    pub code: Option<String>,
+    /// Whether it can be redeemed now.
+    pub state: JoinCodeState,
+    /// When it stops working, RFC 3339 in UTC; `null` when it does not expire.
+    pub expires_at: Option<String>,
+    /// When it was created, RFC 3339 in UTC.
+    pub created_at: String,
+}
+
+impl JoinCodeResponse {
+    /// Shapes a code as of `now`.
+    pub fn new(live: &LiveJoinCode, now: DateTime) -> Self {
+        let state = if live.code.is_none() {
+            JoinCodeState::Unusable
+        } else if live.expires_at.is_some_and(|expiry| expiry <= now) {
+            JoinCodeState::Expired
+        } else {
+            JoinCodeState::Active
+        };
+        Self {
+            code: live.code.as_ref().map(|code| code.display()),
+            state,
+            expires_at: live.expires_at.map(rfc3339),
+            created_at: rfc3339(live.created_at),
+        }
+    }
+
+    /// Shapes a code as of the current time.
+    pub fn current(live: &LiveJoinCode) -> Self {
+        Self::new(live, now_utc())
+    }
+}
+
+/// Body of the join-code endpoints.
+#[derive(Serialize)]
+pub struct JoinCodeEnvelope {
+    /// The live code; `null` when joining is disabled.
+    pub join_code: Option<JoinCodeResponse>,
+}
+
+/// Body of `POST /api/courses/join`.
+#[derive(Deserialize, Validate)]
+#[serde(deny_unknown_fields)]
+pub struct JoinCourseRequest {
+    /// The code as typed; case, spaces and hyphens do not matter.
+    #[validate(length(min = 1, max = 64))]
+    pub code: String,
+}
+
+/// Body of a successful `POST /api/courses/join`.
+#[derive(Debug, Serialize)]
+pub struct JoinCourseResponse {
+    /// The course the caller now belongs to.
+    pub course_id: Uuid,
+    /// The caller's role in it.
+    pub role: CourseRole,
+    /// Whether the caller already was a member, in which case nothing changed.
+    pub already_member: bool,
+}
+
+impl From<Redemption> for JoinCourseResponse {
+    fn from(redemption: Redemption) -> Self {
+        Self {
+            course_id: redemption.course_id,
+            role: redemption.role,
+            already_member: !redemption.joined,
+        }
     }
 }
 

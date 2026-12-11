@@ -35,7 +35,7 @@ use features::{
         service::DefaultAuthService,
         step_up::{DefaultStepUpService, RedisStepUpStore},
     },
-    courses::{cache::CourseCache, service::DefaultCourseService},
+    courses::{cache::CourseCache, join_code::JoinCodeCipher, service::DefaultCourseService},
     health::DatastoreHealthService,
     mail::{
         outbox::RedisMailOutbox,
@@ -192,6 +192,7 @@ async fn serve(settings: config::Settings) -> anyhow::Result<()> {
     let courses = Arc::new(DefaultCourseService::new(
         database.clone(),
         course_cache.clone(),
+        JoinCodeCipher::new(&settings.join_codes),
     ));
     let opensearch = datastores.opensearch.clone();
     let metrics = metrics::Metrics::new().context("failed to build metrics recorder")?;

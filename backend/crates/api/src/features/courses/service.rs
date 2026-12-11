@@ -9,7 +9,11 @@
 use std::{future::Future, pin::Pin, sync::Arc};
 
 use async_trait::async_trait;
-use sea_orm::{DatabaseConnection, prelude::Uuid};
+use sea_orm::{
+    DatabaseConnection, DbErr, RuntimeErr,
+    prelude::{DateTime, Uuid},
+    sqlx,
+};
 use thiserror::Error;
 
 use super::{
@@ -17,14 +21,19 @@ use super::{
     access::COURSE_ARCHIVED,
     cache::CourseCache,
     entities::course,
+    join_code::{JoinCode, JoinCodeCipher},
     membership::CourseRole,
     page::{Page, PageRequest},
-    store::{self, MembershipError, MyCourse, MyCoursesFilter, StoreResult},
+    store::{self, MembershipError, MyCourse, MyCoursesFilter, Redemption, StoreResult},
 };
 use crate::{
     error::AppError,
     infrastructure::{DatabaseClient, DatabaseError},
 };
+
+/// Attempts made to find an unused join code, and to finish a redemption that
+/// MySQL chose as a deadlock victim.
+const MAX_ATTEMPTS: u32 = 3;
 
 /// Failures of a course use case.
 #[derive(Clone, Copy, Debug, Error, PartialEq, Eq)]
@@ -55,6 +64,13 @@ impl From<MembershipError> for AppError {
             // The only user a request can name is its own caller.
             MembershipError::UnknownUser => return Self::Unauthorized,
             MembershipError::CourseArchived => return COURSE_ARCHIVED,
+            MembershipError::InvalidJoinCode => return Self::InvalidJoinCode,
+            // Every generated code collided, which a retry resolves.
+            MembershipError::JoinCodeTaken => return Self::DependencyUnavailable,
+            MembershipError::CourseNotPublished => (
+                "course_not_published",
+                "publish the course before creating a join code",
+            ),
             MembershipError::DuplicateCourseCode => (
                 "duplicate_course_code",
                 "you already own a course with this code in this term",
@@ -84,6 +100,18 @@ pub struct CourseRecord {
     pub course: course::Model,
     /// The user's membership role; `None` when they are not a member.
     pub role: Option<CourseRole>,
+}
+
+/// The live join code of a course, as its managers see it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LiveJoinCode {
+    /// The code; `None` when it was stored under an earlier `COURSE_JOIN_CODE_KEY`
+    /// and therefore no longer works.
+    pub code: Option<JoinCode>,
+    /// When it stops working (UTC); `None` means it does not expire.
+    pub expires_at: Option<DateTime>,
+    /// When it was created (UTC).
+    pub created_at: DateTime,
 }
 
 /// Course use cases.
@@ -134,22 +162,56 @@ pub trait CourseService: Send + Sync {
         course_id: Uuid,
         target: CourseStatus,
     ) -> Result<course::Model, CourseError>;
+
+    /// Reads the live join code of a course. Callers must have authorized a
+    /// manager of the course.
+    async fn join_code(&self, course_id: Uuid) -> Result<Option<LiveJoinCode>, CourseError>;
+
+    /// Creates a new join code for a published course, replacing any other at
+    /// once. Callers must have authorized `actor` as a manager of the course.
+    async fn issue_join_code(
+        &self,
+        course_id: Uuid,
+        actor: Uuid,
+        expires_at: Option<DateTime>,
+    ) -> Result<LiveJoinCode, CourseError>;
+
+    /// Deletes the join code of a course, if any. Callers must have authorized a
+    /// manager of the course.
+    async fn disable_join_code(&self, course_id: Uuid) -> Result<(), CourseError>;
+
+    /// Makes `user_id` a student of the course that `code` opens. Callers must
+    /// have applied the join rate limit.
+    ///
+    /// Every unusable code fails with the same
+    /// [`MembershipError::InvalidJoinCode`], whatever the reason.
+    async fn redeem_join_code(&self, code: &str, user_id: Uuid) -> Result<Redemption, CourseError>;
 }
 
 /// [`CourseService`] backed by MySQL.
 pub struct DefaultCourseService {
     database: DatabaseClient,
     cache: Arc<CourseCache>,
+    codes: JoinCodeCipher,
 }
 
 /// One store write, as [`DatabaseClient::run`] expects it.
 type StoreFuture<'a, T> = Pin<Box<dyn Future<Output = StoreResult<T>> + Send + 'a>>;
 
 impl DefaultCourseService {
-    /// Creates the service over the shared pool and the catalogue cache it
-    /// invalidates. Nothing connects until first use.
-    pub(crate) fn new(database: DatabaseClient, cache: Arc<CourseCache>) -> Self {
-        Self { database, cache }
+    /// Creates the service over the shared pool, the catalogue cache it
+    /// invalidates and the cipher protecting join codes. Nothing connects until
+    /// first use.
+    pub(crate) fn new(
+        database: DatabaseClient,
+        cache: Arc<CourseCache>,
+        codes: JoinCodeCipher,
+    ) -> Self {
+        Self {
+            database,
+            cache,
+            codes,
+        }
     }
 
     /// Runs a store write, separating outages from refusals.
@@ -243,6 +305,97 @@ impl CourseService for DefaultCourseService {
             .await?;
         Ok(self.committed(course).await)
     }
+
+    async fn join_code(&self, course_id: Uuid) -> Result<Option<LiveJoinCode>, CourseError> {
+        let stored = self
+            .database
+            .run(move |db| Box::pin(store::join_code(db, course_id)))
+            .await
+            .map_err(|error| unavailable("join_code", &error))?;
+        Ok(stored.map(|stored| LiveJoinCode {
+            code: self
+                .codes
+                .open(course_id, &stored.nonce, &stored.ciphertext),
+            expires_at: stored.expires_at,
+            created_at: stored.created_at,
+        }))
+    }
+
+    async fn issue_join_code(
+        &self,
+        course_id: Uuid,
+        actor: Uuid,
+        expires_at: Option<DateTime>,
+    ) -> Result<LiveJoinCode, CourseError> {
+        let mut attempt = 1;
+        loop {
+            let code = JoinCode::generate();
+            let sealed = self.codes.seal(course_id, &code).map_err(|error| {
+                tracing::error!(%error, "join code encryption failed");
+                CourseError::Unavailable
+            })?;
+            let written = self
+                .write("issue_join_code", move |db| {
+                    Box::pin(store::put_join_code(
+                        db, course_id, sealed, expires_at, actor,
+                    ))
+                })
+                .await;
+            match written {
+                Err(CourseError::Refused(MembershipError::JoinCodeTaken))
+                    if attempt < MAX_ATTEMPTS =>
+                {
+                    attempt += 1;
+                }
+                written => {
+                    return written.map(|stored| LiveJoinCode {
+                        code: Some(code),
+                        expires_at: stored.expires_at,
+                        created_at: stored.created_at,
+                    });
+                }
+            }
+        }
+    }
+
+    async fn disable_join_code(&self, course_id: Uuid) -> Result<(), CourseError> {
+        self.write("disable_join_code", move |db| {
+            Box::pin(store::delete_join_code(db, course_id))
+        })
+        .await
+    }
+
+    async fn redeem_join_code(&self, code: &str, user_id: Uuid) -> Result<Redemption, CourseError> {
+        let code = JoinCode::parse(code).ok_or(MembershipError::InvalidJoinCode)?;
+        let digest = self.codes.digest(&code);
+        let mut attempt = 1;
+        loop {
+            let digest = digest.clone();
+            let outcome = self
+                .database
+                .run(move |db| Box::pin(store::redeem_join_code(db, digest, user_id)))
+                .await;
+            match outcome {
+                // The victim was rolled back completely, so trying again is safe.
+                Err(error) if attempt < MAX_ATTEMPTS && is_deadlock(&error) => attempt += 1,
+                Err(error) => return Err(unavailable("redeem_join_code", &error)),
+                Ok(outcome) => return Ok(outcome?),
+            }
+        }
+    }
+}
+
+/// Whether MySQL rolled the transaction back to resolve a deadlock (SQLSTATE
+/// `40001`).
+fn is_deadlock(error: &DatabaseError) -> bool {
+    let DatabaseError::OperationFailed(
+        DbErr::Exec(RuntimeErr::SqlxError(sqlx::Error::Database(error)))
+        | DbErr::Query(RuntimeErr::SqlxError(sqlx::Error::Database(error))),
+    ) = error
+    else {
+        return false;
+    };
+    error.code().is_some_and(|code| code == "40001")
 }
 
 /// Logs a sanitized datastore failure and maps it to the service error.
@@ -278,6 +431,8 @@ pub(crate) mod tests {
         pub listed: Mutex<Vec<(Uuid, MyCoursesFilter, PageRequest)>>,
         /// A code that is already in use, so creating a course with it is refused.
         pub taken_code: Option<&'static str>,
+        /// Live join codes by course.
+        pub codes: Mutex<HashMap<Uuid, LiveJoinCode>>,
         /// When set, every call fails as unavailable.
         pub unavailable: bool,
     }
@@ -427,6 +582,62 @@ pub(crate) mod tests {
                 .map_err(|_| MembershipError::InvalidTransition)?;
             *course = update.try_into_model().unwrap();
             Ok(course.clone())
+        }
+
+        async fn join_code(&self, course_id: Uuid) -> Result<Option<LiveJoinCode>, CourseError> {
+            Ok(self.codes.lock().unwrap().get(&course_id).cloned())
+        }
+
+        async fn issue_join_code(
+            &self,
+            course_id: Uuid,
+            _actor: Uuid,
+            expires_at: Option<DateTime>,
+        ) -> Result<LiveJoinCode, CourseError> {
+            if self.courses.lock().unwrap()[&course_id].status != CourseStatus::Published {
+                return Err(MembershipError::CourseNotPublished.into());
+            }
+            let code = LiveJoinCode {
+                code: Some(JoinCode::generate()),
+                expires_at,
+                created_at: DateTime::default(),
+            };
+            let mut codes = self.codes.lock().unwrap();
+            codes.insert(course_id, code.clone());
+            Ok(code)
+        }
+
+        async fn disable_join_code(&self, course_id: Uuid) -> Result<(), CourseError> {
+            self.codes.lock().unwrap().remove(&course_id);
+            Ok(())
+        }
+
+        /// Knows only whether a code is live; expiry and course state are covered
+        /// by the MySQL store tests.
+        async fn redeem_join_code(
+            &self,
+            code: &str,
+            user_id: Uuid,
+        ) -> Result<Redemption, CourseError> {
+            let code = JoinCode::parse(code).ok_or(MembershipError::InvalidJoinCode)?;
+            let course_id = self
+                .codes
+                .lock()
+                .unwrap()
+                .iter()
+                .find(|(_, live)| live.code.as_ref() == Some(&code))
+                .map(|(course, _)| *course)
+                .ok_or(MembershipError::InvalidJoinCode)?;
+            let mut roles = self.roles.lock().unwrap();
+            let existing = roles.get(&(course_id, user_id)).copied();
+            let role = *roles
+                .entry((course_id, user_id))
+                .or_insert(CourseRole::Student);
+            Ok(Redemption {
+                course_id,
+                role,
+                joined: existing.is_none(),
+            })
         }
     }
 }
