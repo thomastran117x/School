@@ -20,6 +20,7 @@ use crate::{
         refresh_store::RefreshSessionStore,
         step_up::StepUpStore,
     },
+    telemetry::AUDIT_TARGET,
 };
 
 /// Failures of a user use case.
@@ -289,7 +290,7 @@ impl UserService for DefaultUserService {
         {
             InstructorOutcome::Changed => {
                 tracing::info!(
-                    target: "audit",
+                    target: AUDIT_TARGET,
                     event = if granted { "instructor_granted" } else { "instructor_revoked" },
                     actor_id = %actor,
                     user_id = %user_id,
