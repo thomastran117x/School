@@ -2,6 +2,9 @@
 //!
 //! This crate wires configuration, shared infrastructure, feature services, HTTP
 //! routing, telemetry, and graceful shutdown into one Axum server process.
+//!
+//! `backend-api` serves HTTP. `backend-api worker` runs the mail delivery worker
+//! from the same image instead.
 #![warn(missing_docs)]
 #![warn(rustdoc::broken_intra_doc_links)]
 
@@ -22,22 +25,95 @@ use std::sync::Arc;
 use anyhow::Context;
 use features::{
     auth::{
-        access_token::AccessTokenService, identity::MySqlIdentityStore, password::PasswordHashing,
+        access_token::AccessTokenService, email_token::RedisEmailTokenStore,
+        identity::MySqlIdentityStore, password::PasswordHashing,
         refresh_store::RedisRefreshSessionStore, service::DefaultAuthService,
     },
     courses::cache::CourseCache,
     health::DatastoreHealthService,
+    mail::{
+        queue::RedisMailQueue,
+        sender::SmtpMailSender,
+        templates::Templates,
+        worker::{MailWorker, WorkerConfig},
+    },
     users::service::DefaultUserService,
 };
 use infrastructure::Datastores;
 use state::{AppState, AppStateParts};
 
 #[tokio::main]
-/// Loads the application and serves HTTP requests until a shutdown signal arrives.
+/// Loads the configuration and runs the requested process until a shutdown signal.
 async fn main() -> anyhow::Result<()> {
     let settings = config::Settings::from_env().context("failed to load configuration")?;
     telemetry::init(&settings).context("failed to initialize tracing")?;
 
+    match std::env::args().nth(1).as_deref() {
+        None => serve(settings).await,
+        Some("worker") => run_mail_worker(settings).await,
+        Some(_) => anyhow::bail!("unknown command; expected no argument or `worker`"),
+    }
+}
+
+/// Runs the mail worker until a shutdown signal arrives, then lets the current round
+/// finish within the shutdown timeout.
+async fn run_mail_worker(settings: config::Settings) -> anyhow::Result<()> {
+    let from = settings
+        .mail
+        .from
+        .clone()
+        .context("MAIL_FROM is required to run the mail worker")?;
+    let frontend = settings
+        .frontend_base_url
+        .clone()
+        .context("FRONTEND_BASE_URL is required to run the mail worker")?;
+    let sender = SmtpMailSender::new(&settings.mail, &from).context("invalid SMTP settings")?;
+    let datastores = Datastores::initialize(&settings)
+        .await
+        .context("failed to initialize datastore clients")?;
+    let database = datastores.mysql.clone();
+    let redis = datastores.redis.clone();
+    let consumer = std::env::var("HOSTNAME")
+        .ok()
+        .filter(|name| !name.is_empty() && name.len() <= 64)
+        .unwrap_or_else(|| format!("worker-{}", uuid::Uuid::new_v4().simple()));
+    let worker = MailWorker::new(
+        Arc::new(RedisMailQueue::new(redis.clone())),
+        Arc::new(MySqlIdentityStore::new(database.clone())),
+        Arc::new(RedisEmailTokenStore::new(redis, settings.email_tokens)),
+        Arc::new(sender),
+        Templates::new(frontend, settings.email_tokens),
+        WorkerConfig::new(
+            consumer,
+            settings.mail.max_delivery_attempts,
+            settings.redis.command_timeout,
+            settings.mail.smtp_timeout,
+        ),
+    );
+
+    let (stop_tx, stop_rx) = tokio::sync::watch::channel(false);
+    let mut task = tokio::spawn(async move { worker.run(stop_rx).await });
+    tokio::select! {
+        result = &mut task => result.context("mail worker task failed")?,
+        () = shutdown::signal() => {
+            let _ = stop_tx.send(true);
+            match tokio::time::timeout(settings.shutdown_timeout, task).await {
+                Ok(result) => result.context("mail worker task failed")?,
+                Err(_) => tracing::warn!("timed out waiting for the mail worker to stop"),
+            }
+        }
+    }
+
+    match tokio::time::timeout(settings.shutdown_timeout, database.close()).await {
+        Ok(Ok(())) => tracing::info!("database pool closed"),
+        Ok(Err(error)) => tracing::warn!(%error, "failed to close database pool"),
+        Err(_) => tracing::warn!("timed out closing database pool"),
+    }
+    Ok(())
+}
+
+/// Serves HTTP requests until a shutdown signal arrives.
+async fn serve(settings: config::Settings) -> anyhow::Result<()> {
     let datastores = Datastores::initialize(&settings)
         .await
         .context("failed to initialize datastore clients")?;

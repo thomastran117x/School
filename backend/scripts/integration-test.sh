@@ -205,7 +205,20 @@ cargo test --locked -p backend-api --bin backend-api \
     -- --ignored
 
 echo "Checking the distributed rate limiter (bursts, refill, expiry, atomicity, replicas)."
-cargo test --locked -p backend-api --bin backend-api     middleware::rate_limit::limiter::tests::integration::     -- --ignored
+cargo test --locked -p backend-api --bin backend-api \
+    middleware::rate_limit::limiter::tests::integration:: \
+    -- --ignored
+
+echo "Checking email token issuance replaces the previous link."
+cargo test --locked -p backend-api --bin backend-api \
+    features::auth::email_token::tests::integration:: \
+    -- --ignored
+
+echo "Checking the mail outbox consumer group (delivery, retry claims, dead letters)."
+# These tests share the real outbox stream, so they run one at a time.
+cargo test --locked -p backend-api --bin backend-api \
+    features::mail::queue::tests::integration:: \
+    -- --ignored --test-threads=1
 
 echo "Starting the backend API."
 cargo build --locked -p backend-api

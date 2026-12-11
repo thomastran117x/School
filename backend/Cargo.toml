@@ -22,6 +22,8 @@ ed25519-dalek = { version = "2.1", features = ["pkcs8"] }
 http-body-util = "0.1"
 # Pinned to 11.1 (released 2026-09-16); `rust_crypto` is the pure-Rust backend (no C toolchain).
 jsonwebtoken = { version = "11.1", default-features = false, features = ["rust_crypto"] }
+# SMTP delivery for the mail worker; native-tls matches the other datastore clients.
+lettre = { version = "0.11", default-features = false, features = ["builder", "hostname", "smtp-transport", "tokio1", "tokio1-native-tls"] }
 metrics = "0.24"
 metrics-exporter-prometheus = { version = "0.18", default-features = false }
 opensearch = { version = "2.4", default-features = false, features = ["native-tls"] }

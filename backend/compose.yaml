@@ -67,12 +67,22 @@ services:
       start_period: 30s
     restart: unless-stopped
 
+  mailpit:
+    # Local SMTP sink for verification and password-reset mail. Nothing leaves the
+    # machine; read messages at http://localhost:8025 (or its JSON API).
+    image: axllent/mailpit:v1.34.1
+    ports:
+      - "${MAILPIT_SMTP_PORT:-1025}:1025"
+      - "${MAILPIT_UI_PORT:-8025}:8025"
+    restart: unless-stopped
+
   api:
     profiles: ["full"]
     build:
       context: .
       dockerfile: Dockerfile
-    environment:
+    # The anchor lets the mail worker share the API's configuration.
+    environment: &backend-environment
       APP_HOST: 0.0.0.0
       APP_PORT: 3000
       RUST_LOG: ${RUST_LOG:-backend_api=info,tower_http=info}
@@ -128,6 +138,20 @@ services:
       REDIS_COMMAND_TIMEOUT_MS: ${REDIS_COMMAND_TIMEOUT_MS:-1000}
       REDIS_TLS_MODE: ${REDIS_TLS_MODE:-disabled}
       OPENSEARCH_URL: http://opensearch:9200
+      # SMTP_TLS=none is accepted only with APP_ENV=development (the Mailpit default).
+      # Like the datastore URLs, the relay address differs inside the network: SMTP_HOST and
+      # SMTP_PORT in .env are for processes run on the host, where localhost reaches Mailpit.
+      SMTP_HOST: ${CONTAINER_SMTP_HOST:-mailpit}
+      SMTP_PORT: ${CONTAINER_SMTP_PORT:-1025}
+      SMTP_TLS: ${SMTP_TLS:-none}
+      SMTP_USERNAME: ${SMTP_USERNAME:-}
+      SMTP_PASSWORD: ${SMTP_PASSWORD:-}
+      SMTP_TIMEOUT_MS: ${SMTP_TIMEOUT_MS:-10000}
+      MAIL_FROM: ${MAIL_FROM:-School <no-reply@school.localhost>}
+      MAIL_MAX_DELIVERY_ATTEMPTS: ${MAIL_MAX_DELIVERY_ATTEMPTS:-5}
+      FRONTEND_BASE_URL: ${FRONTEND_BASE_URL:-http://localhost:3040}
+      EMAIL_VERIFICATION_TTL_SECONDS: ${EMAIL_VERIFICATION_TTL_SECONDS:-86400}
+      PASSWORD_RESET_TTL_SECONDS: ${PASSWORD_RESET_TTL_SECONDS:-1800}
     ports:
       - "${API_PORT:-3000}:3000"
     depends_on:
@@ -143,6 +167,27 @@ services:
       timeout: 3s
       retries: 10
     # Must exceed SHUTDOWN_TIMEOUT_MS plus pool-close time, or Docker SIGKILLs mid-drain.
+    stop_grace_period: 15s
+    restart: unless-stopped
+
+  mail-worker:
+    profiles: ["full"]
+    build:
+      context: .
+      dockerfile: Dockerfile
+    # Same image as the API; the `worker` argument runs the mail delivery loop.
+    command: ["worker"]
+    environment:
+      <<: *backend-environment
+      # Names this consumer in the Redis group; keep it stable across restarts.
+      HOSTNAME: mail-worker
+    depends_on:
+      mysql:
+        condition: service_started
+      redis:
+        condition: service_started
+      mailpit:
+        condition: service_started
     stop_grace_period: 15s
     restart: unless-stopped
 

@@ -13,6 +13,7 @@ This document defines how Redis must be run when it holds refresh sessions along
 | Namespace | Class | If lost | Rebuild |
 | --- | --- | --- | --- |
 | `RefreshToken`, `RefreshFamily`, `UserSessions` | **Auth-critical** | Users are signed out and must log in again. Lost family keys also remove reuse detection for tokens already rotated. | None. MySQL holds no session state. |
+| `MailOutbox`, `MailDeadLetter`, `EmailToken`, `EmailTokenUser` | **Auth-critical** | Queued verification and reset messages are not sent, and outstanding links stop working. Users request a new link. | None. Signup and recovery re-enqueue on request. |
 | `Session`, `Lock` | Auth-critical when used | Same as above for sessions. Lost locks only allow brief duplicate work. | None |
 | `Course`, `Cache` | Disposable | Slower reads until refilled. No correctness impact, because Redis is never consulted for authorization. | MySQL (cache-aside) |
 | `RateLimit` | Advisory | Buckets reset, so clients briefly get a fresh burst. | Self-healing |
@@ -72,6 +73,8 @@ An eviction on the auth instance is an incident. Alert on `evicted_keys > 0`.
 | `course` list | 60 s | `COURSE_CACHE_LIST_TTL_SECONDS` |
 | `course` `ver.*`, `gen.v1` | 24 hours | fixed |
 | `ratelimit` | Idle buckets expire (about 1 minute default) | rate-limit script |
+| `mail_outbox`, `mail_dead_letter` streams | 30 days, refreshed on every write; length capped near 10,000 entries | fixed |
+| `email_token`, `email_token_user` | 24 hours (verification) / 30 minutes (reset) | `EMAIL_VERIFICATION_TTL_SECONDS`, `PASSWORD_RESET_TTL_SECONDS` |
 
 Shortening token or family TTLs lowers auth memory use and bounds how long a stale session can live. Lengthening them raises both.
 
@@ -98,6 +101,8 @@ Shortening token or family TTLs lowers auth memory use and bounds how long a sta
 | `FLUSHALL` or `FLUSHDB` on the auth instance | **All sessions lost** | Same as a lost volume. Restrict these commands with ACLs. |
 | Redis unreachable | Unchanged | Refresh and auth rate limits fail closed (503). General rate limiting uses a bounded in-process fallback. Course reads go to MySQL. |
 | API restart | Unaffected (state is in Redis) | The API starts even if Redis is down. Redis is connected lazily. |
+
+**Mail streams.** The outbox is a Redis stream read by the `mail-workers` consumer group, so it must live on the auth instance with `noeviction` and AOF: eviction would silently drop queued messages. Entries hold only a message kind and a user id; addresses are read from MySQL when the worker sends, and email tokens are stored only as SHA-256 hashes. If the stream expires or is deleted, the next worker read recreates the stream and its group. Inspect the backlog with `XLEN app:v1:mail_outbox:stream` and `XPENDING app:v1:mail_outbox:stream mail-workers`; inspect failures with `XRANGE app:v1:mail_dead_letter:stream - +`.
 
 Refresh tokens are server-side state. Losing Redis never exposes credentials: tokens are stored only as SHA-256 hashes. The worst outcome is a forced re-login.
 

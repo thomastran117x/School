@@ -72,6 +72,88 @@ pub struct Settings {
     pub metrics: MetricsSettings,
     /// Rate-limit policies and trusted proxy ranges.
     pub rate_limit: RateLimitSettings,
+    /// Outgoing mail (SMTP) settings used by the mail worker.
+    pub mail: MailSettings,
+    /// Lifetimes of email verification and password-reset tokens.
+    pub email_tokens: EmailTokenSettings,
+    /// Origin of the browser application, used to build links in emails. The mail
+    /// worker refuses to start without it.
+    pub frontend_base_url: Option<Url>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// Lifetimes of the one-time tokens sent by email.
+pub struct EmailTokenSettings {
+    /// Lifetime of an email verification link (1 hour to 7 days).
+    pub verification_ttl: Duration,
+    /// Lifetime of a password-reset link (5 minutes to 24 hours).
+    pub password_reset_ttl: Duration,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// Transport security used for the SMTP connection.
+pub enum SmtpTlsMode {
+    /// Plain-text SMTP. Only accepted with `APP_ENV=development` (local Mailpit).
+    None,
+    /// Connect in plain text, then upgrade with `STARTTLS` (required to succeed).
+    StartTls,
+    /// Implicit TLS from the first byte (SMTPS, usually port 465).
+    Tls,
+}
+
+impl FromStr for SmtpTlsMode {
+    type Err = ();
+
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        match value.to_ascii_lowercase().as_str() {
+            "none" => Ok(Self::None),
+            "starttls" => Ok(Self::StartTls),
+            "tls" => Ok(Self::Tls),
+            _ => Err(()),
+        }
+    }
+}
+
+#[derive(Clone, PartialEq, Eq)]
+/// SMTP delivery settings for the mail worker.
+///
+/// Its `Debug` output redacts the SMTP password.
+pub struct MailSettings {
+    /// SMTP relay host name.
+    pub smtp_host: String,
+    /// SMTP relay port.
+    pub smtp_port: u16,
+    /// Transport security for the relay connection.
+    pub smtp_tls: SmtpTlsMode,
+    /// Optional SMTP username; always paired with [`Self::smtp_password`].
+    pub smtp_username: Option<String>,
+    /// Optional SMTP password; always paired with [`Self::smtp_username`].
+    pub smtp_password: Option<String>,
+    /// Connect and command timeout for one delivery attempt.
+    pub smtp_timeout: Duration,
+    /// `From` mailbox, such as `School <no-reply@example.edu>`. The mail worker
+    /// refuses to start without it.
+    pub from: Option<String>,
+    /// Deliveries attempted per message before it is moved to the dead-letter stream.
+    pub max_delivery_attempts: u32,
+}
+
+impl std::fmt::Debug for MailSettings {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("MailSettings")
+            .field("smtp_host", &self.smtp_host)
+            .field("smtp_port", &self.smtp_port)
+            .field("smtp_tls", &self.smtp_tls)
+            .field("smtp_username", &self.smtp_username)
+            .field(
+                "smtp_password",
+                &self.smtp_password.as_ref().map(|_| "[REDACTED]"),
+            )
+            .field("smtp_timeout", &self.smtp_timeout)
+            .field("from", &self.from)
+            .field("max_delivery_attempts", &self.max_delivery_attempts)
+            .finish()
+    }
 }
 
 /// Token-bucket size and refill rate for one policy.
@@ -675,6 +757,24 @@ impl Settings {
             http: http_settings(&get)?,
             metrics: metrics_settings(&get)?,
             rate_limit: rate_limit_settings(&get)?,
+            mail: mail_settings(&get, environment)?,
+            email_tokens: EmailTokenSettings {
+                verification_ttl: bounded_seconds(
+                    &get,
+                    "EMAIL_VERIFICATION_TTL_SECONDS",
+                    "86400",
+                    Duration::from_secs(60 * 60),
+                    Duration::from_secs(7 * 24 * 60 * 60),
+                )?,
+                password_reset_ttl: bounded_seconds(
+                    &get,
+                    "PASSWORD_RESET_TTL_SECONDS",
+                    "1800",
+                    Duration::from_secs(5 * 60),
+                    Duration::from_secs(24 * 60 * 60),
+                )?,
+            },
+            frontend_base_url: frontend_base_url(&get, environment)?,
         };
 
         let server_address = settings.server_address()?;
@@ -982,6 +1082,66 @@ fn http_settings(get: &impl Fn(&str) -> Option<String>) -> Result<HttpSettings, 
     })
 }
 
+/// Parses SMTP delivery settings.
+///
+/// Plain-text SMTP is refused outside development, so a misconfiguration cannot
+/// send verification and reset links over an unencrypted connection.
+fn mail_settings(
+    get: &impl Fn(&str) -> Option<String>,
+    environment: Environment,
+) -> Result<MailSettings, ConfigError> {
+    let smtp_tls: SmtpTlsMode = parse(get, "SMTP_TLS", "starttls")?;
+    if smtp_tls == SmtpTlsMode::None && environment != Environment::Development {
+        return Err(ConfigError::InsecureSmtpOutsideDevelopment);
+    }
+    let smtp_username = non_empty(get("SMTP_USERNAME"));
+    let smtp_password = non_empty(get("SMTP_PASSWORD"));
+    if smtp_username.is_some() != smtp_password.is_some() {
+        return Err(ConfigError::IncompleteSmtpCredentials);
+    }
+    let from = non_empty(get("MAIL_FROM"));
+    if let Some(from) = from.as_ref() {
+        from.parse::<lettre::message::Mailbox>()
+            .map_err(|_| ConfigError::InvalidMailFrom)?;
+    }
+    let max_delivery_attempts: u32 = parse(get, "MAIL_MAX_DELIVERY_ATTEMPTS", "5")?;
+    if !(1..=20).contains(&max_delivery_attempts) {
+        return Err(ConfigError::OutOfRange {
+            key: "MAIL_MAX_DELIVERY_ATTEMPTS",
+            min: 1,
+            max: 20,
+        });
+    }
+    Ok(MailSettings {
+        smtp_host: optional(get, "SMTP_HOST", "localhost"),
+        smtp_port: parse(get, "SMTP_PORT", "587")?,
+        smtp_tls,
+        smtp_username,
+        smtp_password,
+        smtp_timeout: duration(get, "SMTP_TIMEOUT_MS", "10000")?,
+        from,
+        max_delivery_attempts,
+    })
+}
+
+/// Parses the optional browser-application origin used in email links.
+///
+/// Links carry one-time tokens, so the origin must be HTTPS outside development.
+fn frontend_base_url(
+    get: &impl Fn(&str) -> Option<String>,
+    environment: Environment,
+) -> Result<Option<Url>, ConfigError> {
+    let Some(value) = non_empty(get("FRONTEND_BASE_URL")) else {
+        return Ok(None);
+    };
+    let origin = normalize_origin(&value).map_err(|_| ConfigError::InvalidFrontendBaseUrl)?;
+    let url = Url::parse(&origin).map_err(|_| ConfigError::InvalidFrontendBaseUrl)?;
+    if url.scheme() != "https" && environment != Environment::Development {
+        return Err(ConfigError::InsecureFrontendBaseUrl);
+    }
+    Ok(Some(url))
+}
+
 /// Parses a `true`/`false` flag from a configuration source.
 fn parse_bool(
     get: &impl Fn(&str) -> Option<String>,
@@ -1228,6 +1388,21 @@ pub enum ConfigError {
     /// The metrics listener was configured on the public API address.
     #[error("METRICS_ADDR must differ from the public API address")]
     MetricsAddressConflict,
+    /// `SMTP_TLS=none` was configured outside development.
+    #[error("SMTP_TLS may only be none with APP_ENV=development")]
+    InsecureSmtpOutsideDevelopment,
+    /// Only one of the two SMTP credential values was supplied.
+    #[error("SMTP_USERNAME and SMTP_PASSWORD must either both be set or both be omitted")]
+    IncompleteSmtpCredentials,
+    /// `MAIL_FROM` was not a valid mailbox.
+    #[error("MAIL_FROM must be a mailbox such as \"School <no-reply@example.edu>\"")]
+    InvalidMailFrom,
+    /// `FRONTEND_BASE_URL` was not an exact `http(s)://host[:port]` origin.
+    #[error("FRONTEND_BASE_URL must be an origin such as https://school.example.edu")]
+    InvalidFrontendBaseUrl,
+    /// `FRONTEND_BASE_URL` used plain HTTP outside development.
+    #[error("FRONTEND_BASE_URL must use https outside APP_ENV=development")]
+    InsecureFrontendBaseUrl,
     /// The configured HTTP host and port did not form a valid socket address.
     #[error("APP_HOST {host:?} and APP_PORT {port} do not form a valid socket address")]
     InvalidSocketAddress {
@@ -1965,5 +2140,92 @@ mod tests {
                 ..
             })
         ));
+    }
+
+    #[test]
+    fn mail_settings_are_parsed_and_validated() {
+        let with = |extra: &[(&'static str, &'static str)]| {
+            let mut values = required_values();
+            values.extend_from_slice(extra);
+            settings(&values)
+        };
+        let defaults = with(&[]).unwrap();
+        assert_eq!(defaults.mail.smtp_host, "localhost");
+        assert_eq!(defaults.mail.smtp_port, 587);
+        assert_eq!(defaults.mail.smtp_tls, SmtpTlsMode::StartTls);
+        assert_eq!(defaults.mail.smtp_timeout, Duration::from_secs(10));
+        assert_eq!(defaults.mail.max_delivery_attempts, 5);
+        assert!(defaults.mail.from.is_none());
+        assert!(defaults.frontend_base_url.is_none());
+        assert_eq!(
+            defaults.email_tokens.verification_ttl,
+            Duration::from_secs(86_400)
+        );
+        assert_eq!(
+            defaults.email_tokens.password_reset_ttl,
+            Duration::from_secs(1_800)
+        );
+        assert!(matches!(
+            with(&[("PASSWORD_RESET_TTL_SECONDS", "60")]).err(),
+            Some(ConfigError::OutOfRange {
+                key: "PASSWORD_RESET_TTL_SECONDS",
+                ..
+            })
+        ));
+
+        let configured = with(&[
+            ("SMTP_HOST", "smtp.example.edu"),
+            ("SMTP_PORT", "465"),
+            ("SMTP_TLS", "tls"),
+            ("SMTP_USERNAME", "mailer"),
+            ("SMTP_PASSWORD", "hunter2-secret"),
+            ("MAIL_FROM", "School <no-reply@example.edu>"),
+            ("FRONTEND_BASE_URL", "https://school.example.edu/"),
+        ])
+        .unwrap();
+        assert_eq!(configured.mail.smtp_tls, SmtpTlsMode::Tls);
+        assert_eq!(
+            configured.frontend_base_url.unwrap().as_str(),
+            "https://school.example.edu/"
+        );
+        let debug = format!("{:?}", configured.mail);
+        assert!(!debug.contains("hunter2-secret"), "{debug}");
+        assert!(debug.contains("[REDACTED]"));
+
+        assert_eq!(
+            with(&[("SMTP_TLS", "none")]).err(),
+            Some(ConfigError::InsecureSmtpOutsideDevelopment)
+        );
+        assert!(with(&[("SMTP_TLS", "none"), ("APP_ENV", "development")]).is_ok());
+        assert_eq!(
+            with(&[("SMTP_USERNAME", "mailer")]).err(),
+            Some(ConfigError::IncompleteSmtpCredentials)
+        );
+        assert_eq!(
+            with(&[("MAIL_FROM", "not a mailbox")]).err(),
+            Some(ConfigError::InvalidMailFrom)
+        );
+        assert!(matches!(
+            with(&[("MAIL_MAX_DELIVERY_ATTEMPTS", "0")]).err(),
+            Some(ConfigError::OutOfRange { .. })
+        ));
+        assert_eq!(
+            with(&[("FRONTEND_BASE_URL", "http://school.example.edu")]).err(),
+            Some(ConfigError::InsecureFrontendBaseUrl)
+        );
+        assert!(
+            with(&[
+                ("FRONTEND_BASE_URL", "http://localhost:3040"),
+                ("APP_ENV", "development")
+            ])
+            .is_ok()
+        );
+        for invalid in ["https://school.example.edu/app", "ftp://x", "*.example.edu"] {
+            assert_eq!(
+                with(&[("FRONTEND_BASE_URL", invalid)]).err(),
+                Some(ConfigError::InvalidFrontendBaseUrl),
+                "{invalid}"
+            );
+        }
     }
 }

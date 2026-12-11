@@ -2,24 +2,16 @@
 
 use std::time::Duration;
 
-use async_trait::async_trait;
-use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
-use rand::{RngCore, rngs::OsRng};
-use sha2::{Digest, Sha256};
-
 use super::{
     models::{IssuedSession, RefreshStoreError, RotationOutcome},
     scripts,
 };
 use crate::{
     config::AuthSettings,
+    features::auth::token::{generate_token, hash_token, is_well_formed},
     infrastructure::{Cache, Key, KeyNamespace, RedisClient, RedisError},
 };
-
-/// Number of random bytes in a refresh token (256 bits).
-const TOKEN_BYTES: usize = 32;
-/// Length of a base64url-encoded refresh token without padding.
-const TOKEN_LENGTH: usize = 43;
+use async_trait::async_trait;
 
 #[async_trait]
 /// Storage contract for refresh sessions.
@@ -195,29 +187,6 @@ impl RefreshSessionStore for RedisRefreshSessionStore {
 fn unavailable(error: RedisError) -> RefreshStoreError {
     tracing::error!(%error, "refresh session store operation failed");
     RefreshStoreError::Unavailable
-}
-
-/// Generates a 256-bit opaque token from the operating system's random source.
-fn generate_token() -> String {
-    let mut bytes = [0_u8; TOKEN_BYTES];
-    OsRng.fill_bytes(&mut bytes);
-    URL_SAFE_NO_PAD.encode(bytes)
-}
-
-/// Returns whether `token` has the shape produced by [`generate_token`].
-fn is_well_formed(token: &str) -> bool {
-    token.len() == TOKEN_LENGTH
-        && token
-            .bytes()
-            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
-}
-
-/// Returns the lowercase hex SHA-256 digest used as the stored token identifier.
-fn hash_token(token: &str) -> String {
-    Sha256::digest(token.as_bytes())
-        .iter()
-        .map(|byte| format!("{byte:02x}"))
-        .collect()
 }
 
 /// Builds the Redis key for a token without ever embedding the token itself.

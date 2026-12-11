@@ -51,11 +51,18 @@ Invoke-RestMethod http://127.0.0.1:3000/health/live
 Invoke-RestMethod http://127.0.0.1:3000/health/ready
 ```
 
+To deliver verification and password-reset mail locally, start the Mailpit SMTP sink and run the mail worker in a second terminal. Read the messages at `http://localhost:8025`:
+
+```powershell
+docker compose up --detach mailpit
+cargo run -p backend-api -- worker
+```
+
 Liveness returns HTTP 200 whenever the process can serve requests. Readiness checks MySQL, Redis, and OpenSearch concurrently and returns HTTP 503 if any dependency is unavailable. Connection errors are logged internally but are not returned in the response.
 
 ## Run the complete stack in Docker
 
-The `full` profile includes the API image. The API intentionally depends only on the datastore containers starting, not becoming healthy, so it can start in an unready state and recover.
+The `full` profile includes the API image and the `mail-worker` service, which runs the same image with the `worker` argument and delivers mail to the always-on `mailpit` container (inbox at `http://localhost:8025`). Inside Compose the relay address comes from `CONTAINER_SMTP_HOST` and `CONTAINER_SMTP_PORT` (default `mailpit:1025`); `SMTP_HOST=localhost` in `.env` is for a worker run on the host. The API intentionally depends only on the datastore containers starting, not becoming healthy, so it can start in an unready state and recover.
 
 ```powershell
 Copy-Item .env.example .env
@@ -130,6 +137,15 @@ Configuration comes from environment variables. For local Cargo runs, `dotenvy` 
 | `METRICS_ENABLED` | No | `true` | Start the Prometheus metrics listener |
 | `METRICS_ADDR` | No | `127.0.0.1:9090` | Metrics listener address; must differ from the API address |
 | `METRICS_BEARER_TOKEN` | When `METRICS_ADDR` is not loopback | unset | Bearer token scrapers must send; never logged |
+| `FRONTEND_BASE_URL` | For the mail worker | unset | Browser-app origin used in email links; https outside development; no path |
+| `MAIL_FROM` | For the mail worker | unset | `From` mailbox, for example `School <no-reply@example.edu>` |
+| `SMTP_HOST` / `SMTP_PORT` | No | `localhost` / `587` | SMTP relay |
+| `SMTP_TLS` | No | `starttls` | `starttls`, `tls` (implicit, usually port 465), or `none`; `none` is refused unless `APP_ENV=development` |
+| `SMTP_USERNAME` / `SMTP_PASSWORD` | No | unset | Relay credentials; set both or neither; the password is never logged |
+| `SMTP_TIMEOUT_MS` | No | `10000` | Connect and command timeout for one delivery attempt |
+| `MAIL_MAX_DELIVERY_ATTEMPTS` | No | `5` | Deliveries attempted (1 to 20) before a message moves to the dead-letter stream |
+| `EMAIL_VERIFICATION_TTL_SECONDS` | No | `86400` | Lifetime of a verification link (1 hour to 7 days) |
+| `PASSWORD_RESET_TTL_SECONDS` | No | `1800` | Lifetime of a password-reset link (5 minutes to 24 hours) |
 
 ### HTTP hardening, errors and logging
 
@@ -241,10 +257,26 @@ All keys are built with `Key::new(KeyNamespace, id)` as `app:v1:<namespace>:<id>
 | `RefreshFamily` | `app:v1:refresh_family:` | `REFRESH_FAMILY_MAX_LIFETIME_SECONDS` | Live session family; deleting it revokes the session |
 | `UserSessions` | `app:v1:user_sessions:` | `REFRESH_FAMILY_MAX_LIFETIME_SECONDS` | Set of a user's family ids, used by logout-all |
 | `Course` | `app:v1:course:` | `COURSE_CACHE_*_TTL_SECONDS` | Course catalogue read cache and its invalidation counters |
+| `MailOutbox` | `app:v1:mail_outbox:` | 30 days, refreshed on each enqueue | Outbox stream read by the mail worker's consumer group |
+| `MailDeadLetter` | `app:v1:mail_dead_letter:` | 30 days | Messages that exhausted their delivery attempts |
+| `EmailToken` | `app:v1:email_token:` | `EMAIL_VERIFICATION_TTL_SECONDS` / `PASSWORD_RESET_TTL_SECONDS` | One verification or reset token, keyed by its SHA-256 hash |
+| `EmailTokenUser` | `app:v1:email_token_user:` | same as the token | Pointer to a user's current token per purpose, so a new link replaces the old one |
 
 ### Redis operations
 
 Refresh sessions are auth-critical and share Redis with disposable caches. Full requirements are in [docs/redis-operations.md](docs/redis-operations.md): AOF persistence (`appendfsync everysec`) plus a replica in production, `maxmemory-policy noeviction` on any instance holding sessions (every key has a TTL, so `volatile-*` policies do not protect them), explicit `maxmemory` and alert thresholds, backup and restore rules, restart and session-loss behaviour, and the recommendation to isolate auth sessions from cache workloads on a separate instance. The Compose Redis service applies the development baseline, with the memory cap set by `REDIS_MAXMEMORY` (default `256mb`).
+
+### Mail delivery
+
+Transactional email goes through an outbox, so a slow or failed SMTP relay never delays or fails an API request. Code lives in `crates/api/src/features/mail/`.
+
+- **Enqueue.** The API appends `{kind, user, enqueued_at}` to the `app:v1:mail_outbox:stream` Redis stream (`XADD … MAXLEN ~ 10000`). Kinds are `verify_email`, `password_reset`, `account_exists` and `oauth_only_recovery`. Entries hold no address and no token.
+- **Deliver.** `backend-api worker` reads the stream through the `mail-workers` consumer group (`XREADGROUP`). For each entry it re-reads the account from MySQL and skips messages the account no longer needs (for example, a verification link for an already-verified account). It then mints any one-time token, renders the message (plain text plus HTML, Canadian English) and sends it over SMTP. Run any number of workers; the group gives each entry to one of them.
+- **Tokens.** Verification and reset tokens are minted when the message is sent: 256 random bits, stored only as a SHA-256 hash with a TTL, with the user id and a fingerprint of the destination address. Issuing a token for a user and purpose replaces the previous one, so only the newest link works. Links carry the token in the URL fragment (`/verify-email#token=…`, `/reset-password#token=…`), which browsers never send to a server or in a `Referer`.
+- **Retry.** A failed send (an SMTP `4xx`, a timeout, or MySQL or the token store being unavailable) leaves the entry pending. The worker claims entries idle for 60 seconds (`XPENDING` + `XCLAIM`) and tries again; Redis counts the deliveries. A resent message carries a fresh token. Each worker takes one entry at a time and abandons an attempt after 45 seconds, so an entry never becomes claimable while a worker is still sending it. A larger `SMTP_TIMEOUT_MS` or `REDIS_COMMAND_TIMEOUT_MS` raises both limits together.
+- **Dead letters.** After `MAIL_MAX_DELIVERY_ATTEMPTS`, after an SMTP `5xx` or invalid address, or for a malformed entry, the worker copies the entry to `app:v1:mail_dead_letter:stream` with a reason and acknowledges it. Inspect it with `XRANGE app:v1:mail_dead_letter:stream - +`; the user can always request a new link.
+- **Logging.** Logs carry the message kind, user id and attempt number only, never an address, token or relay reply text.
+- **Shutdown.** On SIGTERM or Ctrl+C the worker finishes the current entry and exits. An entry it read but did not settle is retried by another worker.
 
 ### Course catalogue cache
 
