@@ -13,8 +13,8 @@ use std::fmt;
 
 use async_trait::async_trait;
 use sea_orm::{
-    ActiveEnum, ActiveValue, ColumnTrait, DbErr, EntityTrait, QueryFilter, QuerySelect, SqlErr,
-    TransactionTrait,
+    ActiveEnum, ActiveValue, ColumnTrait, DbErr, EntityTrait, QueryFilter, QueryOrder, QuerySelect,
+    SqlErr, TransactionTrait,
     prelude::{DateTime, Expr, Uuid},
 };
 use thiserror::Error;
@@ -44,6 +44,54 @@ pub enum DeletionOutcome {
     AlreadyDeleted,
     /// No account has this id.
     NotFound,
+}
+
+/// The ways an account can sign in.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SignInMethods {
+    /// Whether the account has a password credential.
+    pub has_password: bool,
+    /// Linked provider identities, oldest first.
+    pub identities: Vec<LinkedIdentity>,
+}
+
+/// One linked provider identity, without its subject.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LinkedIdentity {
+    /// The provider.
+    pub provider: IdentityProvider,
+    /// When it was linked (UTC).
+    pub linked_at: DateTime,
+}
+
+/// Result of linking a provider identity to an existing account.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LinkOutcome {
+    /// The identity is now linked.
+    Linked,
+    /// The identity was already linked to this account; nothing changed.
+    AlreadyLinked,
+    /// The identity belongs to another account; nothing changed.
+    IdentityTaken,
+    /// The account already has a different identity for this provider.
+    ProviderTaken,
+    /// The account is missing or may not sign in.
+    AccountUnavailable,
+    /// The provider's subject or tenant does not fit the schema.
+    InvalidIdentity,
+}
+
+/// Result of unlinking a provider identity.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum UnlinkOutcome {
+    /// The identity was removed.
+    Unlinked,
+    /// The account has no identity for this provider.
+    NotLinked,
+    /// It is the account's only way to sign in; nothing changed.
+    LastMethod,
+    /// The account is missing or may not sign in.
+    AccountUnavailable,
 }
 
 /// Display name given to every deleted account.
@@ -205,6 +253,27 @@ pub trait IdentityStore: Send + Sync {
         display_name: String,
     ) -> Result<Option<UserAccount>, IdentityStoreError>;
 
+    /// Lists how a live account can sign in, or `None` when it is missing or
+    /// closed.
+    async fn sign_in_methods(&self, id: Uuid) -> Result<Option<SignInMethods>, IdentityStoreError>;
+
+    /// Links `identity` to the live account `id` in one transaction holding the
+    /// user row lock. Never moves an identity between accounts.
+    async fn link_identity(
+        &self,
+        id: Uuid,
+        identity: FederatedIdentity,
+    ) -> Result<LinkOutcome, IdentityStoreError>;
+
+    /// Removes the account's identity for `provider`, unless it is the only way
+    /// left to sign in. The check and the delete run in one transaction holding
+    /// the user row lock, so concurrent unlinks cannot remove the last method.
+    async fn unlink_identity(
+        &self,
+        id: Uuid,
+        provider: IdentityProvider,
+    ) -> Result<UnlinkOutcome, IdentityStoreError>;
+
     /// Turns the account into an anonymized tombstone in one transaction.
     ///
     /// The row stays so owned courses and memberships keep a valid reference;
@@ -351,6 +420,63 @@ impl IdentityStore for MySqlIdentityStore {
             .map_err(|error| unavailable("update_display_name", &error))
     }
 
+    async fn sign_in_methods(&self, id: Uuid) -> Result<Option<SignInMethods>, IdentityStoreError> {
+        self.database
+            .run(move |db| {
+                Box::pin(async move {
+                    let Some(account) = user::Entity::find_by_id(id).one(db).await? else {
+                        return Ok(None);
+                    };
+                    if !UserAccount::from(account).can_sign_in() {
+                        return Ok(None);
+                    }
+                    let has_password = local_credential::Entity::find_by_id(id)
+                        .one(db)
+                        .await?
+                        .is_some();
+                    let identities = external_identity::Entity::find()
+                        .filter(external_identity::Column::UserId.eq(id))
+                        .order_by_asc(external_identity::Column::LinkedAt)
+                        .all(db)
+                        .await?
+                        .into_iter()
+                        .map(|identity| LinkedIdentity {
+                            provider: identity.provider,
+                            linked_at: identity.linked_at,
+                        })
+                        .collect();
+                    Ok(Some(SignInMethods {
+                        has_password,
+                        identities,
+                    }))
+                })
+            })
+            .await
+            .map_err(|error| unavailable("sign_in_methods", &error))
+    }
+
+    async fn link_identity(
+        &self,
+        id: Uuid,
+        identity: FederatedIdentity,
+    ) -> Result<LinkOutcome, IdentityStoreError> {
+        self.database
+            .run(move |db| Box::pin(link_identity(db, id, identity)))
+            .await
+            .map_err(|error| unavailable("link_identity", &error))
+    }
+
+    async fn unlink_identity(
+        &self,
+        id: Uuid,
+        provider: IdentityProvider,
+    ) -> Result<UnlinkOutcome, IdentityStoreError> {
+        self.database
+            .run(move |db| Box::pin(unlink_identity(db, id, provider)))
+            .await
+            .map_err(|error| unavailable("unlink_identity", &error))
+    }
+
     async fn delete_account(&self, id: Uuid) -> Result<DeletionOutcome, IdentityStoreError> {
         self.database
             .run(move |db| Box::pin(delete_account(db, id)))
@@ -381,6 +507,128 @@ impl IdentityStore for MySqlIdentityStore {
             .await
             .map_err(|error| unavailable("replace_password", &error))
     }
+}
+
+/// Locks the user row and returns whether the account may sign in.
+async fn lock_live_account<C>(txn: &C, id: Uuid) -> Result<bool, DbErr>
+where
+    C: sea_orm::ConnectionTrait,
+{
+    Ok(user::Entity::find_by_id(id)
+        .lock_exclusive()
+        .one(txn)
+        .await?
+        .is_some_and(|account| UserAccount::from(account).can_sign_in()))
+}
+
+/// Links an identity to a live account. See [`IdentityStore::link_identity`].
+///
+/// # Errors
+///
+/// Returns the `DbErr` of any failed statement other than a duplicate identity,
+/// after rolling back.
+pub(crate) async fn link_identity<C>(
+    db: &C,
+    id: Uuid,
+    identity: FederatedIdentity,
+) -> Result<LinkOutcome, DbErr>
+where
+    C: TransactionTrait,
+{
+    let Ok(link) = NewExternalIdentity::new(
+        id,
+        identity.provider,
+        identity.subject.clone(),
+        identity.tenant_id,
+    ) else {
+        return Ok(LinkOutcome::InvalidIdentity);
+    };
+    let txn = db.begin().await?;
+    if !lock_live_account(&txn, id).await? {
+        txn.rollback().await?;
+        return Ok(LinkOutcome::AccountUnavailable);
+    }
+    let existing = external_identity::Entity::find()
+        .filter(external_identity::Column::Provider.eq(identity.provider))
+        .filter(external_identity::Column::ProviderSubject.eq(identity.subject))
+        .one(&txn)
+        .await?;
+    if let Some(existing) = existing {
+        txn.rollback().await?;
+        return Ok(if existing.user_id == id {
+            LinkOutcome::AlreadyLinked
+        } else {
+            LinkOutcome::IdentityTaken
+        });
+    }
+    let has_provider = external_identity::Entity::find()
+        .filter(external_identity::Column::UserId.eq(id))
+        .filter(external_identity::Column::Provider.eq(identity.provider))
+        .one(&txn)
+        .await?
+        .is_some();
+    if has_provider {
+        txn.rollback().await?;
+        return Ok(LinkOutcome::ProviderTaken);
+    }
+    if let Err(error) = external_identity::Entity::insert(link.into_active_model())
+        .exec_without_returning(&txn)
+        .await
+    {
+        txn.rollback().await?;
+        // A concurrent link of the same identity to another account.
+        return match error.sql_err() {
+            Some(SqlErr::UniqueConstraintViolation(_)) => Ok(LinkOutcome::IdentityTaken),
+            _ => Err(error),
+        };
+    }
+    txn.commit().await?;
+    Ok(LinkOutcome::Linked)
+}
+
+/// Unlinks a provider identity unless it is the last sign-in method. See
+/// [`IdentityStore::unlink_identity`].
+///
+/// # Errors
+///
+/// Returns the `DbErr` of any failed statement, after rolling back.
+pub(crate) async fn unlink_identity<C>(
+    db: &C,
+    id: Uuid,
+    provider: IdentityProvider,
+) -> Result<UnlinkOutcome, DbErr>
+where
+    C: TransactionTrait,
+{
+    let txn = db.begin().await?;
+    if !lock_live_account(&txn, id).await? {
+        txn.rollback().await?;
+        return Ok(UnlinkOutcome::AccountUnavailable);
+    }
+    let identities = external_identity::Entity::find()
+        .filter(external_identity::Column::UserId.eq(id))
+        .all(&txn)
+        .await?;
+    let Some(target) = identities
+        .iter()
+        .find(|identity| identity.provider == provider)
+    else {
+        txn.rollback().await?;
+        return Ok(UnlinkOutcome::NotLinked);
+    };
+    let has_password = local_credential::Entity::find_by_id(id)
+        .one(&txn)
+        .await?
+        .is_some();
+    if !has_password && identities.len() == 1 {
+        txn.rollback().await?;
+        return Ok(UnlinkOutcome::LastMethod);
+    }
+    external_identity::Entity::delete_by_id(target.id)
+        .exec(&txn)
+        .await?;
+    txn.commit().await?;
+    Ok(UnlinkOutcome::Unlinked)
 }
 
 /// Tombstones an account in one transaction, locking its row first.
@@ -1252,6 +1500,125 @@ mod tests {
                 store.delete_account(Uuid::now_v7()).await.unwrap(),
                 DeletionOutcome::NotFound
             );
+        }
+
+        async fn federated(store: &MySqlIdentityStore, provider_subject: &str) -> Uuid {
+            match store
+                .create_federated_student(
+                    NewStudentAccount::new(&unique_email(), "Fed".to_owned()),
+                    google(provider_subject, true),
+                )
+                .await
+                .unwrap()
+            {
+                FederatedSignup::Created(id) => id,
+                other => panic!("expected a new account, got {other:?}"),
+            }
+        }
+
+        fn microsoft(subject: &str) -> FederatedIdentity {
+            FederatedIdentity {
+                provider: IdentityProvider::Microsoft,
+                subject: subject.to_owned(),
+                tenant_id: Some("9188040d-6c67-4c5b-b112-36a304b66dad".to_owned()),
+                email_verified: false,
+            }
+        }
+
+        #[tokio::test]
+        #[ignore = "requires the integration-test MySQL instance (DATABASE_URL)"]
+        async fn identities_link_once_and_never_move() {
+            let client = client().await;
+            let store = MySqlIdentityStore::new(client.clone());
+            let google_subject = format!("g-{}", Uuid::now_v7().simple());
+            let owner = federated(&store, &google_subject).await;
+            let other = create(&store).await;
+            let ms_subject = format!("m-{}", Uuid::now_v7().simple());
+
+            assert_eq!(
+                store
+                    .link_identity(other, microsoft(&ms_subject))
+                    .await
+                    .unwrap(),
+                LinkOutcome::Linked
+            );
+            assert_eq!(
+                store
+                    .link_identity(other, microsoft(&ms_subject))
+                    .await
+                    .unwrap(),
+                LinkOutcome::AlreadyLinked
+            );
+            assert_eq!(
+                store
+                    .link_identity(owner, microsoft(&ms_subject))
+                    .await
+                    .unwrap(),
+                LinkOutcome::IdentityTaken
+            );
+            assert_eq!(
+                store
+                    .link_identity(owner, microsoft(&format!("m-{}", Uuid::now_v7().simple())))
+                    .await
+                    .unwrap(),
+                LinkOutcome::Linked
+            );
+            assert_eq!(
+                store
+                    .link_identity(other, google(&google_subject, true))
+                    .await
+                    .unwrap(),
+                LinkOutcome::IdentityTaken,
+                "another account's identity is never moved"
+            );
+            let methods = store.sign_in_methods(other).await.unwrap().unwrap();
+            assert!(methods.has_password);
+            assert_eq!(methods.identities.len(), 1);
+            assert_eq!(methods.identities[0].provider, IdentityProvider::Microsoft);
+            assert_eq!(
+                store
+                    .link_identity(other, microsoft(&format!("m-{}", Uuid::now_v7().simple())))
+                    .await
+                    .unwrap(),
+                LinkOutcome::ProviderTaken
+            );
+        }
+
+        #[tokio::test]
+        #[ignore = "requires the integration-test MySQL instance (DATABASE_URL)"]
+        async fn concurrent_unlinks_never_remove_the_last_method() {
+            let client = client().await;
+            let store = Arc::new(MySqlIdentityStore::new(client.clone()));
+            let user = federated(&store, &format!("g-{}", Uuid::now_v7().simple())).await;
+            assert_eq!(
+                store
+                    .link_identity(user, microsoft(&format!("m-{}", Uuid::now_v7().simple())))
+                    .await
+                    .unwrap(),
+                LinkOutcome::Linked
+            );
+
+            let racers: Vec<_> = [IdentityProvider::Google, IdentityProvider::Microsoft]
+                .into_iter()
+                .cycle()
+                .take(8)
+                .map(|provider| {
+                    let store = store.clone();
+                    tokio::spawn(
+                        async move { store.unlink_identity(user, provider).await.unwrap() },
+                    )
+                })
+                .collect();
+            let mut unlinked = 0;
+            for racer in racers {
+                if racer.await.unwrap() == UnlinkOutcome::Unlinked {
+                    unlinked += 1;
+                }
+            }
+            assert_eq!(unlinked, 1, "exactly one of the two identities can go");
+            let methods = store.sign_in_methods(user).await.unwrap().unwrap();
+            assert!(!methods.has_password);
+            assert_eq!(methods.identities.len(), 1, "one way to sign in remains");
         }
     }
 }

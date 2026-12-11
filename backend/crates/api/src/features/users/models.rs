@@ -4,7 +4,47 @@ use sea_orm::{ActiveEnum, prelude::Uuid};
 use serde::{Deserialize, Serialize};
 use validator::Validate;
 
-use crate::{extract::rules, features::auth::identity::UserAccount};
+use crate::{
+    extract::rules,
+    features::auth::identity::{IdentityProvider, SignInMethods, UserAccount},
+};
+
+/// Body of `GET /api/users/me/sign-in-methods`.
+#[derive(Debug, Serialize, PartialEq, Eq)]
+pub struct SignInMethodsResponse {
+    /// Whether the account has a password.
+    pub password: bool,
+    /// Linked providers, oldest first.
+    pub identities: Vec<LinkedIdentityResponse>,
+}
+
+/// One linked provider. The provider's subject is never exposed.
+#[derive(Debug, Serialize, PartialEq, Eq)]
+pub struct LinkedIdentityResponse {
+    /// `google` or `microsoft`, the same slug as the sign-in routes.
+    pub provider: &'static str,
+    /// When it was linked, RFC 3339 in UTC.
+    pub linked_at: String,
+}
+
+impl From<SignInMethods> for SignInMethodsResponse {
+    fn from(methods: SignInMethods) -> Self {
+        Self {
+            password: methods.has_password,
+            identities: methods
+                .identities
+                .into_iter()
+                .map(|identity| LinkedIdentityResponse {
+                    provider: match identity.provider {
+                        IdentityProvider::Google => "google",
+                        IdentityProvider::Microsoft => "microsoft",
+                    },
+                    linked_at: identity.linked_at.and_utc().to_rfc3339(),
+                })
+                .collect(),
+        }
+    }
+}
 
 /// Body of `DELETE /api/users/me`.
 ///

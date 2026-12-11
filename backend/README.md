@@ -420,6 +420,13 @@ The operation that needs the marker spends it, so one reauthentication authorize
 - `200` with the same body as `GET /api/users/me`, `Cache-Control: no-store`. `401` without a valid token or for a closed account, `422` for invalid values, `503` when MySQL is down.
 - Changing the primary email is deliberately not supported here. It will be a separate flow that verifies the new address before replacing the current one.
 
+**Sign-in methods and linking** (AUTH-17). A signed-in user can add a Google or Microsoft identity to their account explicitly. Accounts are never merged by email.
+
+- **`GET /api/users/me/sign-in-methods`** (bearer, `ActiveAccount`) returns `{"password": bool, "identities": [{"provider": "google" | "microsoft", "linked_at"}]}`. Provider subjects and tenants are never returned.
+- **Link.** `POST /api/auth/oauth/{provider}/start` with `{"intent":"link"}`, a bearer token, the CSRF header and a recent reauthentication, which starting the flow spends (`403` `reauthentication_required` without one). The callback links the returned identity to the signed-in account in one transaction holding the user row lock, and redirects with `linked`, or `already_linked` when it was already this account's. An identity that belongs to another account, or a second identity for a provider the account already has, gives `conflict`; nothing is moved or merged. Linking opens no new session.
+- **`DELETE /api/users/me/sign-in-methods/{provider}`** (bearer, `ActiveAccount`, recent reauthentication) unlinks the account's identity for that provider. `204`; `403` `reauthentication_required`; `404` for an unknown or unlinked provider; `409` `last_sign_in_method` when it is the only way left to sign in (no password and no other identity). The check and the delete run in one transaction holding the user row lock, so concurrent unlinks cannot remove the last method.
+- There is no way yet to remove a password; an account with a password always keeps a way to sign in.
+
 **`DELETE /api/users/me`** (AUTH-12) deletes the caller's own account.
 
 - Requires `Authorization: Bearer`, the body `{"acknowledged": true}` (anything else is `422`; the acknowledgement records that the user saw the consequences and is not proof of identity), and a step-up marker from the last five minutes. Without the marker the answer is `403` `reauthentication_required`. There is no way to name another user.

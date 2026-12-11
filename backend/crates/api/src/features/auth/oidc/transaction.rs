@@ -28,6 +28,10 @@ pub(crate) enum Intent {
     /// identity linked to their account (step-up for sensitive operations).
     #[serde(rename = "reauthenticate")]
     Reauthenticate,
+    /// Link the provider identity to the signed-in account. Needs a recent
+    /// reauthentication, which starting the flow spends.
+    #[serde(rename = "link")]
+    Link,
 }
 
 impl Intent {

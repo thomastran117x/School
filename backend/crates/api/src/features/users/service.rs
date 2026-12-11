@@ -14,7 +14,8 @@ use crate::{
     error::AppError,
     features::auth::{
         identity::{
-            AccountStatus, DeletionOutcome, IdentityStore, IdentityStoreError, UserAccount,
+            AccountStatus, DeletionOutcome, IdentityProvider, IdentityStore, IdentityStoreError,
+            SignInMethods, UnlinkOutcome, UserAccount,
         },
         refresh_store::RefreshSessionStore,
         step_up::StepUpStore,
@@ -34,6 +35,12 @@ pub enum UserError {
     /// The operation needs a recent reauthentication, which is missing or spent.
     #[error("reauthentication required")]
     ReauthenticationRequired,
+    /// The account has no identity for the requested provider.
+    #[error("sign-in method not linked")]
+    NotLinked,
+    /// Removing the method would leave the account with no way to sign in.
+    #[error("last sign-in method")]
+    LastSignInMethod,
 }
 
 impl From<IdentityStoreError> for UserError {
@@ -51,6 +58,8 @@ impl From<UserError> for AppError {
             UserError::NotFound => Self::Unauthorized,
             UserError::Unavailable => Self::DependencyUnavailable,
             UserError::ReauthenticationRequired => Self::ReauthenticationRequired,
+            UserError::NotLinked => Self::NotFound,
+            UserError::LastSignInMethod => Self::LastSignInMethod,
         }
     }
 }
@@ -82,6 +91,13 @@ pub trait UserService: Send + Sync {
     /// and ends every session. Repeating the call after a successful deletion
     /// succeeds without needing another reauthentication.
     async fn delete_account(&self, user_id: Uuid) -> Result<(), UserError>;
+
+    /// Lists how the signed-in user can sign in.
+    async fn sign_in_methods(&self, user_id: Uuid) -> Result<SignInMethods, UserError>;
+
+    /// Removes the signed-in user's identity for `provider` after a recent
+    /// reauthentication. Refused when it is the account's last sign-in method.
+    async fn unlink(&self, user_id: Uuid, provider: IdentityProvider) -> Result<(), UserError>;
 }
 
 /// The editable profile fields. `None` leaves a field unchanged.
@@ -187,6 +203,33 @@ impl UserService for DefaultUserService {
 
     async fn delete_account(&self, user_id: Uuid) -> Result<(), UserError> {
         self.delete_own_account(user_id).await
+    }
+
+    async fn sign_in_methods(&self, user_id: Uuid) -> Result<SignInMethods, UserError> {
+        self.identities
+            .sign_in_methods(user_id)
+            .await?
+            .ok_or(UserError::NotFound)
+    }
+
+    async fn unlink(&self, user_id: Uuid, provider: IdentityProvider) -> Result<(), UserError> {
+        let recently_reauthenticated = self
+            .step_ups
+            .consume(user_id)
+            .await
+            .map_err(|_| UserError::Unavailable)?;
+        if !recently_reauthenticated {
+            return Err(UserError::ReauthenticationRequired);
+        }
+        match self.identities.unlink_identity(user_id, provider).await? {
+            UnlinkOutcome::Unlinked => {
+                tracing::info!(%user_id, ?provider, "provider identity unlinked");
+                Ok(())
+            }
+            UnlinkOutcome::NotLinked => Err(UserError::NotLinked),
+            UnlinkOutcome::LastMethod => Err(UserError::LastSignInMethod),
+            UnlinkOutcome::AccountUnavailable => Err(UserError::NotFound),
+        }
     }
 }
 
@@ -440,6 +483,66 @@ mod tests {
         assert_eq!(
             service.update_profile(Uuid::now_v7(), update).await,
             Err(UserError::NotFound)
+        );
+    }
+
+    #[tokio::test]
+    async fn unlinking_needs_reauthentication_and_never_removes_the_last_method() {
+        use crate::features::auth::identity::{IdentityProvider, PasswordHash};
+
+        let d = deletion(FakeStepUps::default(), FakeSessions::default());
+        let federated = d.identities.insert(
+            "fed@example.com",
+            AccountStatus::Active,
+            Role::Student,
+            None,
+        );
+        d.identities
+            .link(IdentityProvider::Google, "google-1", federated);
+
+        assert_eq!(
+            d.service.unlink(federated, IdentityProvider::Google).await,
+            Err(UserError::ReauthenticationRequired)
+        );
+        d.step_ups.grant(federated).await.unwrap();
+        assert_eq!(
+            d.service.unlink(federated, IdentityProvider::Google).await,
+            Err(UserError::LastSignInMethod)
+        );
+        assert_eq!(
+            d.service
+                .sign_in_methods(federated)
+                .await
+                .unwrap()
+                .identities
+                .len(),
+            1
+        );
+
+        let hash = PasswordHash::new(
+            "$argon2id$v=19$m=19456,t=2,p=1$c2FsdHNhbHQ$aGFzaGhhc2hoYXNo".to_owned(),
+        )
+        .unwrap();
+        let both = d.identities.insert(
+            "both@example.com",
+            AccountStatus::Active,
+            Role::Student,
+            Some(hash),
+        );
+        d.identities.link(IdentityProvider::Microsoft, "ms-1", both);
+        d.step_ups.grant(both).await.unwrap();
+        assert_eq!(
+            d.service.unlink(both, IdentityProvider::Microsoft).await,
+            Ok(())
+        );
+        let methods = d.service.sign_in_methods(both).await.unwrap();
+        assert!(methods.has_password);
+        assert!(methods.identities.is_empty());
+
+        d.step_ups.grant(both).await.unwrap();
+        assert_eq!(
+            d.service.unlink(both, IdentityProvider::Google).await,
+            Err(UserError::NotLinked)
         );
     }
 }

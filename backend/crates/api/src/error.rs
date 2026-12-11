@@ -60,6 +60,9 @@ pub enum AppError {
     /// The HTTP method is not supported for the route.
     #[error("method not allowed")]
     MethodNotAllowed,
+    /// Removing this sign-in method would leave the account with none.
+    #[error("last sign-in method")]
+    LastSignInMethod,
     /// The request conflicts with current state. The message is client-safe.
     #[error("conflict: {0}")]
     Conflict(String),
@@ -141,7 +144,7 @@ impl AppError {
             Self::Forbidden | Self::ReauthenticationRequired => StatusCode::FORBIDDEN,
             Self::NotFound => StatusCode::NOT_FOUND,
             Self::MethodNotAllowed => StatusCode::METHOD_NOT_ALLOWED,
-            Self::Conflict(_) => StatusCode::CONFLICT,
+            Self::Conflict(_) | Self::LastSignInMethod => StatusCode::CONFLICT,
             Self::PayloadTooLarge => StatusCode::PAYLOAD_TOO_LARGE,
             Self::TooManyRequests { .. } => StatusCode::TOO_MANY_REQUESTS,
             Self::ServiceUnavailable { .. } | Self::DependencyUnavailable => {
@@ -164,6 +167,7 @@ impl AppError {
             Self::NotFound => "not_found",
             Self::MethodNotAllowed => "method_not_allowed",
             Self::Conflict(_) => "conflict",
+            Self::LastSignInMethod => "last_sign_in_method",
             Self::PayloadTooLarge => "payload_too_large",
             Self::TooManyRequests { .. } => "rate_limited",
             Self::ServiceUnavailable { .. } => "rate_limit_unavailable",
@@ -182,6 +186,7 @@ impl AppError {
             Self::InvalidCredentials => "invalid email or password",
             Self::Forbidden => "forbidden",
             Self::ReauthenticationRequired => "confirm your identity again to continue",
+            Self::LastSignInMethod => "add another way to sign in before removing this one",
             Self::NotFound => "resource not found",
             Self::MethodNotAllowed => "method not allowed",
             Self::PayloadTooLarge => "request body is too large",

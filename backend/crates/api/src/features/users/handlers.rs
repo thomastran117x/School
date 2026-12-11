@@ -5,19 +5,21 @@
 
 use axum::{
     Json,
-    extract::State,
+    extract::{Path, State},
     http::{HeaderValue, StatusCode, header},
     response::{IntoResponse, Response},
 };
 
 use super::{
-    models::{CurrentUser, DeleteAccountRequest, UpdateProfileRequest},
+    models::{CurrentUser, DeleteAccountRequest, SignInMethodsResponse, UpdateProfileRequest},
     service::ProfileUpdate,
 };
 use crate::{
     error::AppError,
     extract::ValidatedJson,
-    features::auth::{access_token::AuthenticatedPrincipal, cookie, guard::ActiveAccount},
+    features::auth::{
+        access_token::AuthenticatedPrincipal, cookie, guard::ActiveAccount, oidc::Provider,
+    },
     state::AppState,
 };
 
@@ -77,6 +79,43 @@ pub(super) async fn delete_me(
     Ok(response)
 }
 
+/// `GET /api/users/me/sign-in-methods`: how the caller can sign in.
+///
+/// Returns `{"password": bool, "identities": [{"provider", "linked_at"}]}`.
+pub(super) async fn sign_in_methods(
+    State(state): State<AppState>,
+    caller: ActiveAccount,
+) -> Result<Response, AppError> {
+    let methods = state.users.sign_in_methods(caller.account().id).await?;
+    let mut response = Json(SignInMethodsResponse::from(methods)).into_response();
+    response
+        .headers_mut()
+        .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    Ok(response)
+}
+
+/// `DELETE /api/users/me/sign-in-methods/{provider}`: unlinks a provider.
+///
+/// Requires a recent reauthentication. Returns `204`; `403
+/// reauthentication_required`; `404` for an unknown or unlinked provider; `409
+/// last_sign_in_method` when it is the account's only way to sign in.
+pub(super) async fn unlink(
+    State(state): State<AppState>,
+    caller: ActiveAccount,
+    Path(slug): Path<String>,
+) -> Result<Response, AppError> {
+    let provider = Provider::from_slug(&slug).ok_or(AppError::NotFound)?;
+    state
+        .users
+        .unlink(caller.account().id, provider.identity_provider())
+        .await?;
+    let mut response = StatusCode::NO_CONTENT.into_response();
+    response
+        .headers_mut()
+        .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    Ok(response)
+}
+
 /// Shapes a profile response; profiles are never cached.
 fn profile_response(account: crate::features::auth::identity::UserAccount) -> Response {
     let mut response = Json(CurrentUser::from(account)).into_response();
@@ -105,7 +144,10 @@ mod tests {
         app,
         features::{
             auth::{
-                identity::{AccountStatus, Role, UserAccount},
+                identity::{
+                    AccountStatus, IdentityProvider, LinkedIdentity, Role, SignInMethods,
+                    UserAccount,
+                },
                 service::tests::account,
             },
             users::service::{UserError, UserService},
@@ -119,6 +161,8 @@ mod tests {
         requested: Mutex<Vec<Uuid>>,
         updates: Mutex<Vec<(Uuid, ProfileUpdate)>>,
         deletions: Mutex<Vec<Uuid>>,
+        unlinks: Mutex<Vec<(Uuid, IdentityProvider)>>,
+        unlink_outcome: Option<UserError>,
     }
 
     impl StubUsers {
@@ -128,6 +172,8 @@ mod tests {
                 requested: Mutex::new(Vec::new()),
                 updates: Mutex::new(Vec::new()),
                 deletions: Mutex::new(Vec::new()),
+                unlinks: Mutex::new(Vec::new()),
+                unlink_outcome: None,
             })
         }
     }
@@ -156,6 +202,21 @@ mod tests {
         async fn delete_account(&self, user_id: Uuid) -> Result<(), UserError> {
             self.deletions.lock().unwrap().push(user_id);
             self.outcome.clone().map(|_| ())
+        }
+
+        async fn sign_in_methods(&self, _user_id: Uuid) -> Result<SignInMethods, UserError> {
+            self.outcome.clone().map(|_| SignInMethods {
+                has_password: false,
+                identities: vec![LinkedIdentity {
+                    provider: IdentityProvider::Microsoft,
+                    linked_at: sea_orm::prelude::DateTime::default(),
+                }],
+            })
+        }
+
+        async fn unlink(&self, user_id: Uuid, provider: IdentityProvider) -> Result<(), UserError> {
+            self.unlinks.lock().unwrap().push((user_id, provider));
+            self.unlink_outcome.map_or(Ok(()), Err)
         }
     }
 
@@ -450,5 +511,79 @@ mod tests {
         let response = delete_me_request(users.clone(), None, r#"{"acknowledged":true}"#).await;
         assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
         assert!(users.deletions.lock().unwrap().is_empty());
+    }
+
+    /// Sends `request` with `users` and a live account behind the guard.
+    async fn send_as(users: Arc<StubUsers>, request: Request<Body>) -> Response {
+        let mut state = test_support::default_state().await;
+        state.users = users;
+        app::router(state).oneshot(request).await.unwrap()
+    }
+
+    #[tokio::test]
+    async fn sign_in_methods_list_providers_without_subjects() {
+        let account = account(AccountStatus::Active, Role::Student);
+        let id = account.id;
+        let request = Request::builder()
+            .uri("/api/users/me/sign-in-methods")
+            .header(
+                header::AUTHORIZATION,
+                bearer(id, Role::Student).await.unwrap(),
+            )
+            .body(Body::empty())
+            .unwrap();
+        let response = send_as(StubUsers::returning(Ok(account)), request).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = json(response).await;
+        assert_eq!(body["password"], false);
+        assert_eq!(body["identities"][0]["provider"], "microsoft");
+        assert!(body["identities"][0].get("subject").is_none());
+    }
+
+    #[tokio::test]
+    async fn unlink_maps_outcomes_and_validates_the_provider() {
+        let account = account(AccountStatus::Active, Role::Student);
+        let id = account.id;
+        for (slug, outcome, status) in [
+            ("google", None, StatusCode::NO_CONTENT),
+            (
+                "google",
+                Some(UserError::ReauthenticationRequired),
+                StatusCode::FORBIDDEN,
+            ),
+            (
+                "microsoft",
+                Some(UserError::LastSignInMethod),
+                StatusCode::CONFLICT,
+            ),
+            ("google", Some(UserError::NotLinked), StatusCode::NOT_FOUND),
+            ("github", None, StatusCode::NOT_FOUND),
+        ] {
+            let users = Arc::new(StubUsers {
+                outcome: Ok(account.clone()),
+                requested: Mutex::new(Vec::new()),
+                updates: Mutex::new(Vec::new()),
+                deletions: Mutex::new(Vec::new()),
+                unlinks: Mutex::new(Vec::new()),
+                unlink_outcome: outcome,
+            });
+            let request = Request::builder()
+                .method("DELETE")
+                .uri(format!("/api/users/me/sign-in-methods/{slug}"))
+                .header(
+                    header::AUTHORIZATION,
+                    bearer(id, Role::Student).await.unwrap(),
+                )
+                .body(Body::empty())
+                .unwrap();
+            let response = send_as(users.clone(), request).await;
+            assert_eq!(response.status(), status, "{slug} {outcome:?}");
+            if status == StatusCode::CONFLICT {
+                assert_eq!(json(response).await["error"]["code"], "last_sign_in_method");
+            }
+            if slug == "github" {
+                assert!(users.unlinks.lock().unwrap().is_empty());
+            }
+        }
     }
 }

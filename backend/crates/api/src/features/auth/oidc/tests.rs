@@ -909,6 +909,104 @@ mod reauthentication {
     }
 }
 
+/// The `link` intent (AUTH-17).
+mod linking {
+    use super::*;
+    use crate::features::auth::step_up::StepUpStore;
+
+    async fn link(h: &Harness, user: uuid::Uuid, overrides: Value) -> CallbackOutcome {
+        h.step_ups.grant(user).await.unwrap();
+        let started = h
+            .service
+            .start(Provider::Google, Intent::Link, Some(user))
+            .await
+            .unwrap();
+        let (code, state) = h.idp.authorize(&started.authorization_url, overrides);
+        h.service
+            .callback(
+                Provider::Google,
+                CallbackParams {
+                    code: Some(code),
+                    state: Some(state),
+                    ..CallbackParams::default()
+                },
+                Some(started.binding),
+            )
+            .await
+    }
+
+    fn owner(h: &Harness, subject: &str) -> Option<uuid::Uuid> {
+        h.identities
+            .identities
+            .lock()
+            .unwrap()
+            .get(&(IdentityProvider::Google, subject.to_owned()))
+            .copied()
+    }
+
+    #[tokio::test]
+    async fn linking_needs_a_fresh_reauthentication_and_spends_it() {
+        let identities = FakeIdentityStore::default();
+        let user = identities.insert(
+            "ada@example.com",
+            AccountStatus::Active,
+            Role::Student,
+            None,
+        );
+        let h = harness_with(identities, FakeSessions::default()).await;
+
+        assert!(matches!(
+            h.service
+                .start(Provider::Google, Intent::Link, Some(user))
+                .await,
+            Err(super::super::service::StartError::ReauthenticationRequired)
+        ));
+        let outcome = link(&h, user, json!({"sub": "google-new"})).await;
+        assert!(matches!(outcome, CallbackOutcome::Linked), "{outcome:?}");
+        assert_eq!(owner(&h, "google-new"), Some(user));
+        assert!(
+            h.step_ups.granted.lock().unwrap().is_empty(),
+            "the proof is spent"
+        );
+        assert!(
+            h.sessions.issued.lock().unwrap().is_empty(),
+            "linking opens no session"
+        );
+
+        let again = link(&h, user, json!({"sub": "google-new"})).await;
+        assert!(matches!(again, CallbackOutcome::AlreadyLinked), "{again:?}");
+    }
+
+    #[tokio::test]
+    async fn identities_are_never_moved_between_accounts() {
+        let identities = FakeIdentityStore::default();
+        let user = identities.insert(
+            "ada@example.com",
+            AccountStatus::Active,
+            Role::Student,
+            None,
+        );
+        let other = identities.insert("bo@example.com", AccountStatus::Active, Role::Student, None);
+        identities.link(IdentityProvider::Google, "google-of-bo", other);
+        let h = harness_with(identities, FakeSessions::default()).await;
+
+        let outcome = link(&h, user, json!({"sub": "google-of-bo"})).await;
+        assert!(matches!(outcome, CallbackOutcome::Conflict), "{outcome:?}");
+        assert_eq!(owner(&h, "google-of-bo"), Some(other));
+
+        // A second Google identity for the same account is refused too.
+        assert!(matches!(
+            link(&h, user, json!({"sub": "google-first"})).await,
+            CallbackOutcome::Linked
+        ));
+        assert!(matches!(
+            link(&h, user, json!({"sub": "google-second"})).await,
+            CallbackOutcome::Conflict
+        ));
+        assert_eq!(owner(&h, "google-second"), None);
+    }
+}
+
 /// Router-level checks: CSRF on start, the binding cookie, and the redirect.
 mod routes {
     use super::*;
