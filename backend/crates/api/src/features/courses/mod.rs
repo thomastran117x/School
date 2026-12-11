@@ -58,6 +58,8 @@ pub(crate) mod access;
 #[allow(dead_code, unused_imports)]
 pub(crate) mod cache;
 mod dto;
+#[cfg(test)]
+mod e2e_tests;
 #[allow(dead_code, unused_imports)]
 pub(crate) mod entities;
 mod handlers;
