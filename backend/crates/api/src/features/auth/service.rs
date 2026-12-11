@@ -368,8 +368,8 @@ pub(crate) mod tests {
             auth::{
                 identity::{
                     AccountStatus, DELETED_DISPLAY_NAME, DeletionOutcome, FederatedIdentity,
-                    FederatedSignup, IdentityProvider, LinkOutcome, LinkedIdentity, PasswordHash,
-                    Role, SignInMethods, UnlinkOutcome,
+                    FederatedSignup, IdentityProvider, InstructorOutcome, LinkOutcome,
+                    LinkedIdentity, PasswordHash, Role, SignInMethods, UnlinkOutcome,
                 },
                 refresh_store::RotationOutcome,
             },
@@ -715,6 +715,39 @@ pub(crate) mod tests {
                 account.email_verified = true;
             }
             Ok(true)
+        }
+
+        async fn set_instructor(
+            &self,
+            _actor: Uuid,
+            id: Uuid,
+            granted: bool,
+        ) -> Result<InstructorOutcome, IdentityStoreError> {
+            if self.unavailable {
+                return Err(IdentityStoreError::Unavailable);
+            }
+            let mut accounts = self.accounts.lock().unwrap();
+            let Some((account, _)) = accounts
+                .values_mut()
+                .find(|(account, _)| account.id == id && account.can_sign_in())
+            else {
+                return Ok(InstructorOutcome::AccountUnavailable);
+            };
+            let requested = if granted {
+                Role::Instructor
+            } else {
+                Role::Student
+            };
+            Ok(if account.role == Role::Admin {
+                InstructorOutcome::Administrator
+            } else if account.role == requested {
+                InstructorOutcome::Unchanged
+            } else if granted && !account.email_verified {
+                InstructorOutcome::Unverified
+            } else {
+                account.role = requested;
+                InstructorOutcome::Changed
+            })
         }
     }
 

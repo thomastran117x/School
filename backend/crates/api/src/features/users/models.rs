@@ -97,7 +97,7 @@ pub struct CurrentUser {
     pub email: Option<String>,
     /// Display name.
     pub display_name: String,
-    /// `STUDENT` or `ADMIN`.
+    /// `STUDENT`, `INSTRUCTOR` or `ADMIN`.
     pub role: String,
     /// Whether the email address has been verified.
     pub email_verified: bool,

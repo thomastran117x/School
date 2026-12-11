@@ -449,6 +449,15 @@ The operation that needs the marker spends it, so one reauthentication authorize
 - **Retries and outages.** If Redis or MySQL is unavailable before anything changes, the answer is `503` and the marker is untouched or the account unchanged. If the session revocation fails after the transaction committed, the request still returns `204`: refresh re-reads the account and revokes its sessions on first use. Repeating the request after a successful deletion (for example after a lost response) returns `204` without a new reauthentication and repeats the revocation.
 - `PENDING_DELETION` is reserved for a future grace-period workflow; self-service deletion is immediate.
 
+**Instructor provisioning** (AUTH-16). Only users with the global `INSTRUCTOR` or `ADMIN` role may create courses. Administrators grant and revoke the instructor role below `/api/admin/users` (`features/users/admin.rs`). Every route requires the caller's **current** role to be `ADMIN`, read from MySQL; anyone else gets `403`.
+
+- **`GET /api/admin/users?email=`** finds one live account by exact address (any letter case) and returns `{"id", "email", "display_name", "role", "email_verified"}`. `404` when there is none, `422` for an invalid address. There is no user listing or partial search.
+- **`PUT /api/admin/users/{id}/instructor`** grants the role and **`DELETE /api/admin/users/{id}/instructor`** revokes it. Both return `204` and are idempotent. `404` for a missing or closed account; `409` `email_unverified` when granting to an unverified account; `409` `administrator_role` when the target is an administrator, whose role no endpoint can change.
+- **Effect.** A change applies to the next request, because course creation reads the role from MySQL. The `role` in the user's access token catches up at the next refresh.
+- **Revocation policy.** Revoking stops the user from creating courses. Their course memberships are untouched, so they keep teaching the courses they are an `INSTRUCTOR` member of.
+- **Audit trail.** Each actual change writes one `account_role_changes` row (account, administrator, old and new role, time) in the same transaction, plus an `audit` log event with the same ids. A request that changes nothing records nothing.
+- **First administrator.** Administrators are provisioned out-of-band: sign up, verify the address, then run `UPDATE users SET role = 'ADMIN' WHERE normalized_email = '<address>';` against MySQL.
+
 ### Authorization
 
 Every protected route authorizes through a shared extractor in `crates/api/src/features/auth/guard.rs`. No handler parses tokens itself. User ids and roles are never taken from a request body, query or path: they come from the verified access token or from MySQL.
@@ -471,9 +480,9 @@ async fn publish_course(account: ActiveAccount, …) -> Result<…, AppError> {
 ```
 
 - **Token roles are snapshots.** A demoted admin keeps passing `AdminPrincipal`, and a disabled account keeps passing token-only guards, until the access token expires (at most `JWT_ACCESS_TOKEN_TTL_SECONDS`). Mutations must therefore use `ActiveAccount`, which sees the change on the next request. Refresh also re-reads the account, so the next access token carries the new role, or no token is issued for a closed account.
-- **Roles match exactly.** An admin does not pass `StudentPrincipal`. Routes open to every signed-in user take `AuthenticatedPrincipal`.
+- **Roles match exactly.** An admin does not pass `StudentPrincipal`. Routes open to every signed-in user take `AuthenticatedPrincipal`, and routes open to several roles use `ActiveAccount::require_any_role`.
 - **Object ownership is enforced in queries**, not only at the route. Load rows filtered by `principal.user_id()`, for example `/api/users/me` reads only the caller's row. Never accept an owner id from the client.
-- **No elevation path.** Signup rejects `role` and every other unknown field, and accounts are created as `STUDENT`. No endpoint assigns `ADMIN`. Global instructor provisioning is #123. Course-scoped instructor and student permissions come from memberships through the course guard (#117), not from global roles.
+- **No elevation path.** Signup rejects `role` and every other unknown field, and accounts are created as `STUDENT`. No endpoint assigns `ADMIN`. Only an administrator can assign the global `INSTRUCTOR` role (see "Instructor provisioning" above), and it only allows creating courses. Course-scoped instructor and student permissions come from memberships through the course guard (#117), not from global roles.
 
 ### Identity model
 
@@ -549,7 +558,8 @@ All primary and foreign keys use application-generated UUIDv7 values stored as `
 
 | Table | Purpose | Key constraints |
 | --- | --- | --- |
-| `users` | One row per account, including anonymized tombstones | `uq_users_normalized_email` (byte-exact; NULLs allowed only for `DELETED`), role `STUDENT`/`ADMIN` (default `STUDENT`), lifecycle checks below |
+| `users` | One row per account, including anonymized tombstones | `uq_users_normalized_email` (byte-exact; NULLs allowed only for `DELETED`), role `STUDENT`/`INSTRUCTOR`/`ADMIN` (default `STUDENT`), lifecycle checks below |
+| `account_role_changes` | Append-only audit trail of global role changes | `old_role` and `new_role` must be valid and differ; FKs `fk_account_role_changes_user` and `fk_account_role_changes_actor` `RESTRICT` |
 | `local_credentials` | Optional password credential; PK `user_id`, so at most one per user | Argon2id PHC strings only (`$argon2id$…`, `password_algorithm = 'ARGON2ID'`); FK `ON DELETE CASCADE` |
 | `external_identities` | Google / Microsoft OpenID Connect identities | `UNIQUE (provider, provider_subject)` so an identity links to at most one user; `UNIQUE (user_id, provider)` so a user has at most one per provider; `provider IN ('GOOGLE','MICROSOFT')`; `tenant_id` only for `MICROSOFT`; FK `ON DELETE CASCADE` |
 
@@ -575,7 +585,7 @@ A user with no `local_credentials` row is OAuth-only. `users` holds no secret ma
 - Owned courses and course memberships are retained and still point to the tombstone.
 - Self-service deletion always keeps the tombstone row, even for an account with no history, so there is one code path and the id is never reused. The `CASCADE` foreign keys on the auth-only tables exist for an operator hard-deleting an account that has no history.
 
-**Roles.** No API path creates or elevates `ADMIN`. Administrators are provisioned out-of-band. Signup must build its insert from `NewStudentAccount` and reject unknown request fields.
+**Roles.** No API path creates or elevates `ADMIN`. Administrators are provisioned out-of-band, and only they can grant or revoke `INSTRUCTOR`. Rolling back migration `000008` demotes every instructor to `STUDENT` and drops the audit trail. Signup must build its insert from `NewStudentAccount` and reject unknown request fields.
 
 **Federated login and linking.**
 
@@ -649,7 +659,7 @@ The primary key `pk_course_memberships (course_id, user_id)` is the uniqueness r
 
 InnoDB appends the primary key to secondary indexes, so both listings can join to `courses` or `users` without reading the membership rows.
 
-**Course roles and global roles are distinct.** `users.role` (`STUDENT`/`ADMIN`) is an account-wide role. `course_memberships.role` applies to one course only. A globally `STUDENT` account can be the `INSTRUCTOR` of a course it owns, and an `ADMIN` has no course role unless it is a member. In Rust, `CourseRole` and `identity::Role` are separate enums with no conversion between them, and a global role change never touches memberships.
+**Course roles and global roles are distinct.** `users.role` (`STUDENT`/`INSTRUCTOR`/`ADMIN`) is an account-wide role; global `INSTRUCTOR` only allows creating courses. `course_memberships.role` applies to one course only. A globally `STUDENT` account can be the `INSTRUCTOR` of a course it owns, and an `ADMIN` has no course role unless it is a member. In Rust, `CourseRole` and `identity::Role` are separate enums with no conversion between them, and a global role change never touches memberships.
 
 **Owner invariant.** The owner of a course always holds an `INSTRUCTOR` membership of it. The schema cannot express this rule without circular foreign keys or triggers, and the project uses neither. `features/courses/store.rs` enforces it instead:
 

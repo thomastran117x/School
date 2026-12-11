@@ -14,8 +14,8 @@ use crate::{
     error::AppError,
     features::auth::{
         identity::{
-            AccountStatus, DeletionOutcome, IdentityProvider, IdentityStore, IdentityStoreError,
-            SignInMethods, UnlinkOutcome, UserAccount,
+            AccountStatus, DeletionOutcome, EmailAddress, IdentityProvider, IdentityStore,
+            IdentityStoreError, InstructorOutcome, SignInMethods, UnlinkOutcome, UserAccount,
         },
         refresh_store::RefreshSessionStore,
         step_up::StepUpStore,
@@ -41,6 +41,16 @@ pub enum UserError {
     /// Removing the method would leave the account with no way to sign in.
     #[error("last sign-in method")]
     LastSignInMethod,
+    /// An administrator addressed an account that does not exist or is closed.
+    /// Unlike [`UserError::NotFound`], this is not about the caller.
+    #[error("target account not found or closed")]
+    UnknownTarget,
+    /// The target's email address is unverified, so it cannot be an instructor.
+    #[error("target account is unverified")]
+    TargetUnverified,
+    /// The target is an administrator, whose role is never changed over HTTP.
+    #[error("target account is an administrator")]
+    TargetIsAdministrator,
 }
 
 impl From<IdentityStoreError> for UserError {
@@ -60,6 +70,15 @@ impl From<UserError> for AppError {
             UserError::ReauthenticationRequired => Self::ReauthenticationRequired,
             UserError::NotLinked => Self::NotFound,
             UserError::LastSignInMethod => Self::LastSignInMethod,
+            UserError::UnknownTarget => Self::NotFound,
+            UserError::TargetUnverified => Self::ConflictWith {
+                code: "email_unverified",
+                message: "the account must verify its email address first",
+            },
+            UserError::TargetIsAdministrator => Self::ConflictWith {
+                code: "administrator_role",
+                message: "an administrator's role cannot be changed here",
+            },
         }
     }
 }
@@ -98,6 +117,22 @@ pub trait UserService: Send + Sync {
     /// Removes the signed-in user's identity for `provider` after a recent
     /// reauthentication. Refused when it is the account's last sign-in method.
     async fn unlink(&self, user_id: Uuid, provider: IdentityProvider) -> Result<(), UserError>;
+
+    /// Finds the live account with exactly this address, for an administrator.
+    async fn find_by_email(&self, email: &EmailAddress) -> Result<UserAccount, UserError>;
+
+    /// Grants or revokes the global instructor role of `user_id` on behalf of the
+    /// administrator `actor`. Requesting the current state succeeds without a
+    /// change.
+    ///
+    /// Callers must have checked the actor's **current** role. Revoking only stops
+    /// the account from creating courses; its course memberships stay as they are.
+    async fn set_instructor(
+        &self,
+        actor: Uuid,
+        user_id: Uuid,
+        granted: bool,
+    ) -> Result<(), UserError>;
 }
 
 /// The editable profile fields. `None` leaves a field unchanged.
@@ -229,6 +264,42 @@ impl UserService for DefaultUserService {
             UnlinkOutcome::NotLinked => Err(UserError::NotLinked),
             UnlinkOutcome::LastMethod => Err(UserError::LastSignInMethod),
             UnlinkOutcome::AccountUnavailable => Err(UserError::NotFound),
+        }
+    }
+
+    async fn find_by_email(&self, email: &EmailAddress) -> Result<UserAccount, UserError> {
+        self.identities
+            .find_local_login(email)
+            .await?
+            .map(|login| login.account)
+            .filter(UserAccount::can_sign_in)
+            .ok_or(UserError::UnknownTarget)
+    }
+
+    async fn set_instructor(
+        &self,
+        actor: Uuid,
+        user_id: Uuid,
+        granted: bool,
+    ) -> Result<(), UserError> {
+        match self
+            .identities
+            .set_instructor(actor, user_id, granted)
+            .await?
+        {
+            InstructorOutcome::Changed => {
+                tracing::info!(
+                    target: "audit",
+                    event = if granted { "instructor_granted" } else { "instructor_revoked" },
+                    actor_id = %actor,
+                    user_id = %user_id,
+                );
+                Ok(())
+            }
+            InstructorOutcome::Unchanged => Ok(()),
+            InstructorOutcome::AccountUnavailable => Err(UserError::UnknownTarget),
+            InstructorOutcome::Unverified => Err(UserError::TargetUnverified),
+            InstructorOutcome::Administrator => Err(UserError::TargetIsAdministrator),
         }
     }
 }

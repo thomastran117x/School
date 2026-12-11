@@ -33,6 +33,6 @@ pub(crate) use models::{
 pub(crate) use store::{DELETED_DISPLAY_NAME, LinkedIdentity};
 pub(crate) use store::{
     DeletionOutcome, FederatedIdentity, FederatedSignup, IdentityStore, IdentityStoreError,
-    LinkOutcome, LocalLogin, MySqlIdentityStore, SignInMethods, SignupOutcome, UnlinkOutcome,
-    UserAccount,
+    InstructorOutcome, LinkOutcome, LocalLogin, MySqlIdentityStore, SignInMethods, SignupOutcome,
+    UnlinkOutcome, UserAccount,
 };
