@@ -50,6 +50,7 @@ use crate::{
         },
         users::service::UserService,
     },
+    telemetry::AUDIT_TARGET,
 };
 
 /// The course segment of a route. Other path parameters are ignored, so nested
@@ -181,7 +182,7 @@ impl CourseAccess {
 
 /// Records that an administrator used their global role inside a course.
 fn audit_override(event: &'static str, actor: Uuid, course: Uuid) {
-    tracing::info!(target: "audit", event, actor_id = %actor, course_id = %course);
+    tracing::info!(target: AUDIT_TARGET, event, actor_id = %actor, course_id = %course);
 }
 
 impl<S> FromRequestParts<S> for CourseAccess
