@@ -24,7 +24,7 @@ use crate::{
             access_token::AccessTokenService, oidc::OidcService, recovery::RecoveryService,
             refresh_store::RefreshSessionStore, service::AuthService, step_up::StepUpService,
         },
-        courses::cache::CourseCache,
+        courses::{cache::CourseCache, service::CourseService},
         health::HealthService,
         users::service::UserService,
     },
@@ -64,6 +64,8 @@ pub struct AppState {
     pub(crate) step_up: Arc<dyn StepUpService>,
     /// User use cases (current profile).
     pub(crate) users: Arc<dyn UserService>,
+    /// Course use cases, also used by the course guard.
+    pub(crate) courses: Arc<dyn CourseService>,
     /// Fail-open Redis cache for course catalogue reads.
     #[allow(dead_code)] // Consumed by the course catalogue service.
     pub(crate) course_cache: Arc<CourseCache>,
@@ -101,6 +103,8 @@ pub(crate) struct AppStateParts {
     pub(crate) step_up: Arc<dyn StepUpService>,
     /// User service implementation.
     pub(crate) users: Arc<dyn UserService>,
+    /// Course service implementation.
+    pub(crate) courses: Arc<dyn CourseService>,
     /// Course catalogue cache.
     pub(crate) course_cache: Arc<CourseCache>,
     /// Prometheus metrics recorder.
@@ -125,6 +129,7 @@ impl AppState {
             oidc: parts.oidc,
             step_up: parts.step_up,
             users: parts.users,
+            courses: parts.courses,
             course_cache: parts.course_cache,
             metrics: parts.metrics,
             rate_limiter: parts.rate_limiter,
@@ -153,6 +158,12 @@ impl FromRef<AppState> for Arc<Settings> {
 impl FromRef<AppState> for Arc<dyn UserService> {
     fn from_ref(state: &AppState) -> Self {
         Arc::clone(&state.users)
+    }
+}
+
+impl FromRef<AppState> for Arc<dyn CourseService> {
+    fn from_ref(state: &AppState) -> Self {
+        Arc::clone(&state.courses)
     }
 }
 
@@ -190,7 +201,7 @@ pub(crate) mod test_support {
                 service::DefaultAuthService,
                 step_up::{DefaultStepUpService, RedisStepUpStore},
             },
-            courses::cache::CourseCache,
+            courses::{cache::CourseCache, service::DefaultCourseService},
             health::{DependencyState, DependencyStatuses, HealthService, ReadinessReport},
             mail::outbox::RedisMailOutbox,
             users::service::DefaultUserService,
@@ -285,6 +296,7 @@ pub(crate) mod test_support {
             step_ups,
             refresh_sessions.clone(),
         ));
+        let courses = Arc::new(DefaultCourseService::new(database.clone()));
         let metrics = Metrics::new().expect("fixed metric buckets are valid");
         // Effectively unlimited so unrelated router tests are never throttled.
         let rate_limiter = RateLimiter::new(
@@ -308,6 +320,7 @@ pub(crate) mod test_support {
             oidc,
             step_up,
             users,
+            courses,
             course_cache,
             metrics,
             rate_limiter,
