@@ -458,6 +458,25 @@ The operation that needs the marker spends it, so one reauthentication authorize
 - **Audit trail.** Each actual change writes one `account_role_changes` row (account, administrator, old and new role, time) in the same transaction, plus an `audit` log event with the same ids. A request that changes nothing records nothing.
 - **First administrator.** Administrators are provisioned out-of-band: sign up, verify the address, then run `UPDATE users SET role = 'ADMIN' WHERE normalized_email = '<address>';` against MySQL.
 
+### Course API
+
+Routes live in `crates/api/src/features/courses/` and are mounted below `/api/courses`. Every route needs `Authorization: Bearer` and re-reads the account from MySQL, so a closed account gets `401`. Responses set `Cache-Control: no-store`; times are RFC 3339 in UTC. Who may see or change a course is defined in [Course-scoped authorization](#course-scoped-authorization). There is no course application or admin approval: membership is the only way into a course.
+
+**Visibility.** A `DRAFT` course is visible only to its instructors. `PUBLISHED` and `ARCHIVED` courses are visible to every member; an archived course stays readable so members keep their history. Nonmembers see nothing, even of a published course: there is no public catalogue. Global administrators can open any course, which is audited.
+
+**Pagination.** Listings take `limit` (1 to 100, default 20) and `cursor`, and return `{"items": […], "next_cursor": "…" | null}`. Pass `next_cursor` back unchanged to get the next page; `null` means the last page. Cursors are opaque and point after the last returned row, so rows added in the meantime cause no gaps or repeats. A malformed cursor is `400`, an out-of-range limit `422`.
+
+**`GET /api/courses/mine`** lists the caller's courses, most recently joined first.
+
+- Optional filters: `role` (`INSTRUCTOR` or `STUDENT`) and `status` (`DRAFT`, `PUBLISHED` or `ARCHIVED`). Unknown values are `400`.
+- Items: `{"id", "title", "code", "term", "status", "role", "joined_at"}`, where `role` is the caller's role in that course. `code` and `term` can be `null`.
+- Only memberships count, so an administrator sees the courses they belong to, not every course.
+
+**`GET /api/courses/{id}`** returns one course: `{"id", "title", "code", "term", "description", "status", "owner": {"id", "display_name"}, "role", "can_manage", "published_at", "archived_at", "created_at", "updated_at"}`.
+
+- `role` is `null` for an administrator who is not a member. `can_manage` is for display only; the API authorizes every operation again.
+- `404` for a missing course and for one the caller may not see, with the same body.
+
 ### Authorization
 
 Every protected route authorizes through a shared extractor in `crates/api/src/features/auth/guard.rs`. No handler parses tokens itself. User ids and roles are never taken from a request body, query or path: they come from the verified access token or from MySQL.
