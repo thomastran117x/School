@@ -399,6 +399,15 @@ Provider codes, tokens, claims and the client secret are never logged; failures 
 - `200` with `{"id", "email", "display_name", "role", "email_verified", "created_at"}`. Role and verification are read from MySQL. Credentials and lifecycle fields are never included.
 - `401` `unauthorized` for a missing, malformed, expired or wrongly signed token. Also `401` when the account no longer exists or may not sign in, so a still-valid token cannot read a closed account. `503` when MySQL is down.
 
+**`PATCH /api/users/me`** (AUTH-11) updates the caller's own profile.
+
+- Requires `Authorization: Bearer <access token>` and goes through `ActiveAccount`, so the account is re-read and must still be allowed to sign in. No CSRF header is needed (bearer route). The user id comes only from the token; there is no way to name another user.
+- Body: `{"display_name"}`, the only editable field today. It is trimmed, 1 to 120 characters, not blank. An absent field is left unchanged, so `{}` returns the current profile.
+- The request DTO is an allow-list with `deny_unknown_fields`: `role`, `email`, `account_status`, `password`, `id`, linked identities and audit fields are rejected with `422` `unknown_field`, never ignored, so mass assignment is impossible.
+- The update is a single conditional statement (`WHERE id = ? AND account_status IN ('UNVERIFIED','ACTIVE')`), so an account closed between the guard and the write is not edited.
+- `200` with the same body as `GET /api/users/me`, `Cache-Control: no-store`. `401` without a valid token or for a closed account, `422` for invalid values, `503` when MySQL is down.
+- Changing the primary email is deliberately not supported here. It will be a separate flow that verifies the new address before replacing the current one.
+
 ### Authorization
 
 Every protected route authorizes through a shared extractor in `crates/api/src/features/auth/guard.rs`. No handler parses tokens itself. User ids and roles are never taken from a request body, query or path: they come from the verified access token or from MySQL.

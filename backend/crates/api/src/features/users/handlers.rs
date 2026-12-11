@@ -10,9 +10,15 @@ use axum::{
     response::{IntoResponse, Response},
 };
 
-use super::models::CurrentUser;
+use super::{
+    models::{CurrentUser, UpdateProfileRequest},
+    service::ProfileUpdate,
+};
 use crate::{
-    error::AppError, features::auth::access_token::AuthenticatedPrincipal, state::AppState,
+    error::AppError,
+    extract::ValidatedJson,
+    features::auth::{access_token::AuthenticatedPrincipal, guard::ActiveAccount},
+    state::AppState,
 };
 
 /// `GET /api/users/me`: the caller's own profile.
@@ -25,11 +31,36 @@ pub(super) async fn me(
     principal: AuthenticatedPrincipal,
 ) -> Result<Response, AppError> {
     let account = state.users.current_user(principal.user_id()).await?;
+    Ok(profile_response(account))
+}
+
+/// `PATCH /api/users/me`: updates the caller's own editable profile fields.
+///
+/// Requires a bearer token for an account that may sign in (re-checked in
+/// MySQL). Returns `200` with the updated profile; `422` for invalid values or
+/// any field outside the allow-list.
+pub(super) async fn update_me(
+    State(state): State<AppState>,
+    caller: ActiveAccount,
+    ValidatedJson(request): ValidatedJson<UpdateProfileRequest>,
+) -> Result<Response, AppError> {
+    let update = ProfileUpdate {
+        display_name: request.display_name.map(|name| name.trim().to_owned()),
+    };
+    let account = state
+        .users
+        .update_profile(caller.account().id, update)
+        .await?;
+    Ok(profile_response(account))
+}
+
+/// Shapes a profile response; profiles are never cached.
+fn profile_response(account: crate::features::auth::identity::UserAccount) -> Response {
     let mut response = Json(CurrentUser::from(account)).into_response();
     response
         .headers_mut()
         .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
-    Ok(response)
+    response
 }
 
 #[cfg(test)]
@@ -63,6 +94,7 @@ mod tests {
     struct StubUsers {
         outcome: Result<UserAccount, UserError>,
         requested: Mutex<Vec<Uuid>>,
+        updates: Mutex<Vec<(Uuid, ProfileUpdate)>>,
     }
 
     impl StubUsers {
@@ -70,6 +102,7 @@ mod tests {
             Arc::new(Self {
                 outcome,
                 requested: Mutex::new(Vec::new()),
+                updates: Mutex::new(Vec::new()),
             })
         }
     }
@@ -79,6 +112,20 @@ mod tests {
         async fn current_user(&self, user_id: Uuid) -> Result<UserAccount, UserError> {
             self.requested.lock().unwrap().push(user_id);
             self.outcome.clone()
+        }
+
+        async fn update_profile(
+            &self,
+            user_id: Uuid,
+            update: ProfileUpdate,
+        ) -> Result<UserAccount, UserError> {
+            self.updates.lock().unwrap().push((user_id, update.clone()));
+            self.outcome.clone().map(|mut account| {
+                if let Some(name) = update.display_name {
+                    account.display_name = name;
+                }
+                account
+            })
         }
     }
 
@@ -195,5 +242,104 @@ mod tests {
         .await;
         assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
         assert_eq!(json(response).await["error"]["code"], "service_unavailable");
+    }
+
+    async fn patch_me(
+        users: Arc<StubUsers>,
+        authorization: Option<String>,
+        body: &str,
+    ) -> Response {
+        let mut state = test_support::default_state().await;
+        state.users = users;
+        let mut builder = Request::builder()
+            .method("PATCH")
+            .uri("/api/users/me")
+            .header(header::CONTENT_TYPE, "application/json");
+        if let Some(value) = authorization {
+            builder = builder.header(header::AUTHORIZATION, value);
+        }
+        app::router(state)
+            .oneshot(builder.body(Body::from(body.to_owned())).unwrap())
+            .await
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn patch_updates_the_token_subjects_display_name_trimmed() {
+        let account = account(AccountStatus::Active, Role::Student);
+        let id = account.id;
+        let users = StubUsers::returning(Ok(account));
+        let response = patch_me(
+            users.clone(),
+            bearer(id, Role::Student).await,
+            r#"{"display_name":"  Ada Lovelace  "}"#,
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(response.headers()[header::CACHE_CONTROL], "no-store");
+        assert_eq!(json(response).await["display_name"], "Ada Lovelace");
+        let updates = users.updates.lock().unwrap();
+        assert_eq!(updates.len(), 1);
+        assert_eq!(updates[0].0, id, "the id comes only from the token");
+        assert_eq!(updates[0].1.display_name.as_deref(), Some("Ada Lovelace"));
+    }
+
+    #[tokio::test]
+    async fn privileged_and_invalid_fields_are_rejected_without_an_update() {
+        let account = account(AccountStatus::Active, Role::Student);
+        let id = account.id;
+        for body in [
+            r#"{"role":"ADMIN"}"#,
+            r#"{"display_name":"Ada","role":"ADMIN"}"#,
+            r#"{"email":"evil@example.com"}"#,
+            r#"{"account_status":"ACTIVE"}"#,
+            r#"{"password":"a new long password"}"#,
+            r#"{"id":"00000000-0000-0000-0000-000000000000"}"#,
+            r#"{"display_name":"   "}"#,
+            r#"{"display_name":""}"#,
+        ] {
+            let users = StubUsers::returning(Ok(account.clone()));
+            let response = patch_me(users.clone(), bearer(id, Role::Student).await, body).await;
+            assert_eq!(
+                response.status(),
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "{body}"
+            );
+            assert!(users.updates.lock().unwrap().is_empty(), "{body}");
+        }
+        let long = format!(r#"{{"display_name":"{}"}}"#, "x".repeat(121));
+        let users = StubUsers::returning(Ok(account));
+        let response = patch_me(users, bearer(id, Role::Student).await, &long).await;
+        assert_eq!(response.status(), StatusCode::UNPROCESSABLE_ENTITY);
+    }
+
+    #[tokio::test]
+    async fn patch_requires_a_live_account_and_a_token() {
+        let response = patch_me(
+            StubUsers::returning(Ok(account(AccountStatus::Active, Role::Student))),
+            None,
+            r#"{"display_name":"Ada"}"#,
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+
+        let closed = StubUsers::returning(Err(UserError::NotFound));
+        let response = patch_me(
+            closed.clone(),
+            bearer(Uuid::now_v7(), Role::Student).await,
+            r#"{"display_name":"Ada"}"#,
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+        assert!(closed.updates.lock().unwrap().is_empty());
+
+        let down = StubUsers::returning(Err(UserError::Unavailable));
+        let response = patch_me(
+            down,
+            bearer(Uuid::now_v7(), Role::Student).await,
+            r#"{"display_name":"Ada"}"#,
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
     }
 }

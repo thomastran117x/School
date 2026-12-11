@@ -1,9 +1,27 @@
 //! Response bodies of the user endpoints.
 
 use sea_orm::{ActiveEnum, prelude::Uuid};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
+use validator::Validate;
 
-use crate::features::auth::identity::UserAccount;
+use crate::{extract::rules, features::auth::identity::UserAccount};
+
+/// Body of `PATCH /api/users/me`.
+///
+/// The allow-list of editable fields. Unknown fields, including `role`, `email`,
+/// `account_status` and `password`, are rejected with `422 unknown_field`, so a
+/// client can never mass-assign privileged attributes. An absent field is left
+/// unchanged.
+#[derive(Deserialize, Validate)]
+#[serde(deny_unknown_fields)]
+pub struct UpdateProfileRequest {
+    /// New display name; stored trimmed.
+    #[validate(
+        length(min = 1, max = rules::MAX_NAME_LEN),
+        custom(function = "rules::not_blank")
+    )]
+    pub display_name: Option<String>,
+}
 
 /// Body of `GET /api/users/me`: the fields a user may see about themselves.
 ///
