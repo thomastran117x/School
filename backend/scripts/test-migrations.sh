@@ -78,6 +78,11 @@ assert_schema_contract() {
         "SELECT CONCAT_WS(' ', column_type, is_nullable, column_default) FROM information_schema.columns WHERE table_schema = DATABASE() AND table_name = 'users' AND column_name = 'session_version';"
 
     assert_scalar \
+        "the default course version" \
+        "int unsigned NO 0" \
+        "SELECT CONCAT_WS(' ', column_type, is_nullable, column_default) FROM information_schema.columns WHERE table_schema = DATABASE() AND table_name = 'courses' AND column_name = 'version';"
+
+    assert_scalar \
         "audit-preserving foreign keys" \
         "5" \
         "SELECT COUNT(*) FROM information_schema.referential_constraints WHERE constraint_schema = DATABASE() AND constraint_name IN ('fk_courses_owner', 'fk_course_memberships_course', 'fk_course_memberships_user', 'fk_account_role_changes_user', 'fk_account_role_changes_actor') AND update_rule = 'RESTRICT' AND delete_rule = 'RESTRICT';"
@@ -521,7 +526,7 @@ assert_data_contract
 
 echo "Rolling back the instructor role demotes instructors instead of failing."
 mysql_query "UPDATE users SET role = 'INSTRUCTOR' WHERE id = UNHEX('00000000000070008000000000000001');"
-INSTRUCTOR_MIGRATION_STEPS=1
+INSTRUCTOR_MIGRATION_STEPS=2
 cargo run --locked -p migration -- down --num "${INSTRUCTOR_MIGRATION_STEPS}"
 assert_scalar \
     "the role of an instructor after rolling back" \

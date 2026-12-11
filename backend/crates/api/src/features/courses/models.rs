@@ -75,6 +75,11 @@ pub enum CourseModelError {
     },
 }
 
+/// The current time in UTC, as stored in `DATETIME(6)` columns.
+pub fn now_utc() -> DateTime {
+    ChronoDateTimeUtc::from(std::time::SystemTime::now()).naive_utc()
+}
+
 /// Trims a single-line field and checks it is non-empty, bounded, and free of
 /// control characters.
 fn single_line(value: &str, max_chars: usize) -> Option<String> {
@@ -114,22 +119,12 @@ impl NewCourse {
         term: Option<&str>,
         description: String,
     ) -> Result<Self, CourseModelError> {
-        let title = single_line(title, MAX_TITLE_CHARS).ok_or(CourseModelError::InvalidTitle)?;
-        let code = code
-            .map(|code| single_line(code, MAX_CODE_CHARS).ok_or(CourseModelError::InvalidCode))
-            .transpose()?;
-        let term = term
-            .map(|term| single_line(term, MAX_TERM_CHARS).ok_or(CourseModelError::InvalidTerm))
-            .transpose()?;
-        if description.chars().count() > MAX_DESCRIPTION_CHARS {
-            return Err(CourseModelError::DescriptionTooLong);
-        }
         Ok(Self {
             owner_user_id,
-            title,
-            code,
-            term,
-            description,
+            title: valid_title(title)?,
+            code: code.map(valid_code).transpose()?,
+            term: term.map(valid_term).transpose()?,
+            description: valid_description(description)?,
         })
     }
 
@@ -148,10 +143,114 @@ impl NewCourse {
     }
 }
 
+/// A validated partial edit of a course's descriptive fields.
+///
+/// The type is the allow-list of editable fields: there is no owner, status or
+/// timestamp here. An outer `None` leaves a field unchanged; `Some(None)` clears
+/// an optional one.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct CourseChanges {
+    title: Option<String>,
+    code: Option<Option<String>>,
+    term: Option<Option<String>>,
+    description: Option<String>,
+}
+
+impl CourseChanges {
+    /// Validates and normalizes an edit with the same rules as [`NewCourse::new`].
+    ///
+    /// # Errors
+    ///
+    /// Returns the [`CourseModelError`] variant for the first invalid field.
+    pub fn new(
+        title: Option<&str>,
+        code: Option<Option<&str>>,
+        term: Option<Option<&str>>,
+        description: Option<String>,
+    ) -> Result<Self, CourseModelError> {
+        Ok(Self {
+            title: title.map(valid_title).transpose()?,
+            code: code
+                .map(|code| code.map(valid_code).transpose())
+                .transpose()?,
+            term: term
+                .map(|term| term.map(valid_term).transpose())
+                .transpose()?,
+            description: description.map(valid_description).transpose()?,
+        })
+    }
+
+    /// Whether the edit names no field at all.
+    pub fn is_empty(&self) -> bool {
+        *self == Self::default()
+    }
+
+    /// Builds the update of `course`, incrementing its version.
+    pub fn apply_to(self, course: course::Model) -> course::ActiveModel {
+        let version = course.version.wrapping_add(1);
+        let mut update = course.into_active_model();
+        if let Some(title) = self.title {
+            update.title = Set(title);
+        }
+        if let Some(code) = self.code {
+            update.code = Set(code);
+        }
+        if let Some(term) = self.term {
+            update.term = Set(term);
+        }
+        if let Some(description) = self.description {
+            update.description = Set(description);
+        }
+        update.version = Set(version);
+        update
+    }
+}
+
+/// Normalizes a title.
+///
+/// # Errors
+///
+/// [`CourseModelError::InvalidTitle`] when it is blank, too long or multi-line.
+pub fn valid_title(title: &str) -> Result<String, CourseModelError> {
+    single_line(title, MAX_TITLE_CHARS).ok_or(CourseModelError::InvalidTitle)
+}
+
+/// Normalizes a catalogue code.
+///
+/// # Errors
+///
+/// [`CourseModelError::InvalidCode`] when it is blank, too long or multi-line.
+pub fn valid_code(code: &str) -> Result<String, CourseModelError> {
+    single_line(code, MAX_CODE_CHARS).ok_or(CourseModelError::InvalidCode)
+}
+
+/// Normalizes an academic term.
+///
+/// # Errors
+///
+/// [`CourseModelError::InvalidTerm`] when it is blank, too long or multi-line.
+pub fn valid_term(term: &str) -> Result<String, CourseModelError> {
+    single_line(term, MAX_TERM_CHARS).ok_or(CourseModelError::InvalidTerm)
+}
+
+/// Bounds a description, which is otherwise stored as given.
+///
+/// # Errors
+///
+/// [`CourseModelError::DescriptionTooLong`] when it exceeds the stored limit.
+pub fn valid_description(description: String) -> Result<String, CourseModelError> {
+    if description.chars().count() > MAX_DESCRIPTION_CHARS {
+        Err(CourseModelError::DescriptionTooLong)
+    } else {
+        Ok(description)
+    }
+}
+
 /// Builds the update that moves `course` to `target` at `now` (UTC).
 ///
-/// Only `status`, `published_at`, and `archived_at` are changed; the ID and all
-/// other columns stay unchanged, and `updated_at` is maintained by MySQL. The
+/// Only `status`, `published_at`, `archived_at`, and the incremented `version`
+/// are changed; the ID and all other columns stay unchanged, and `updated_at` is
+/// maintained by MySQL. The
 /// timestamps are kept consistent with the migration's lifecycle checks:
 /// `published_at` is set on the first publication only, and `archived_at` is
 /// set when archiving and cleared on restore.
@@ -173,6 +272,7 @@ pub fn transition_status(
     }
     let mut update = course.clone().into_active_model();
     update.status = Set(target);
+    update.version = Set(course.version.wrapping_add(1));
     match target {
         CourseStatus::Published => {
             if course.published_at.is_none() {
@@ -215,6 +315,7 @@ mod tests {
             status,
             published_at,
             archived_at,
+            version: 4,
             created_at: time(0),
             updated_at: time(0),
         }
@@ -352,10 +453,66 @@ mod tests {
     }
 
     #[test]
+    fn edits_change_only_named_fields_and_can_clear_optional_ones() {
+        let mut course = course_in(CourseStatus::Draft, None, None);
+        course.code = Some("CSC101".to_owned());
+        course.term = Some("Fall 2026".to_owned());
+
+        let changes = CourseChanges::new(Some("  Renamed "), Some(None), None, None).unwrap();
+        let update = changes.apply_to(course.clone());
+        assert_eq!(update.title, Set("Renamed".to_owned()));
+        assert_eq!(update.code, Set(None));
+        assert_eq!(update.term, ActiveValue::Unchanged(course.term));
+        assert_eq!(
+            update.owner_user_id,
+            ActiveValue::Unchanged(course.owner_user_id)
+        );
+        assert_eq!(update.status, ActiveValue::Unchanged(CourseStatus::Draft));
+        assert_eq!(update.version, Set(5));
+
+        assert!(CourseChanges::default().is_empty());
+        assert!(
+            !CourseChanges::new(None, Some(None), None, None)
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn edits_are_bounded_like_new_courses() {
+        for (result, expected) in [
+            (
+                CourseChanges::new(Some(" "), None, None, None),
+                CourseModelError::InvalidTitle,
+            ),
+            (
+                CourseChanges::new(None, Some(Some("")), None, None),
+                CourseModelError::InvalidCode,
+            ),
+            (
+                CourseChanges::new(None, None, Some(Some("a\nb")), None),
+                CourseModelError::InvalidTerm,
+            ),
+            (
+                CourseChanges::new(
+                    None,
+                    None,
+                    None,
+                    Some("a".repeat(MAX_DESCRIPTION_CHARS + 1)),
+                ),
+                CourseModelError::DescriptionTooLong,
+            ),
+        ] {
+            assert_eq!(result, Err(expected));
+        }
+    }
+
+    #[test]
     fn publishing_records_the_first_publication_only() {
         let draft = course_in(CourseStatus::Draft, None, None);
         let update = transition_status(&draft, CourseStatus::Published, time(10)).unwrap();
         assert_eq!(update.status, Set(CourseStatus::Published));
+        assert_eq!(update.version, Set(5));
         assert_eq!(update.published_at, Set(Some(time(10))));
         assert_eq!(update.id, ActiveValue::Unchanged(draft.id));
         assert_eq!(update.title, ActiveValue::Unchanged(draft.title.clone()));

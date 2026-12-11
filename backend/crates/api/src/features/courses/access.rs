@@ -94,7 +94,7 @@ impl CourseAccess {
                 tracing::debug!("request rejected: course not visible to the caller");
                 return Err(AppError::NotFound);
             }
-            audit_override("admin_course_access", account.id, course.id);
+            audit("admin_course_access", account.id, course.id);
         }
         Ok(Self {
             account,
@@ -160,7 +160,7 @@ impl CourseAccess {
             return Ok(());
         }
         if self.account.role == Role::Admin {
-            audit_override("admin_course_manage", self.account.id, self.course.id);
+            audit("admin_course_manage", self.account.id, self.course.id);
             return Ok(());
         }
         Err(AppError::Forbidden)
@@ -180,8 +180,8 @@ impl CourseAccess {
     }
 }
 
-/// Records that an administrator used their global role inside a course.
-fn audit_override(event: &'static str, actor: Uuid, course: Uuid) {
+/// Records a security-relevant action on a course, with ids only.
+pub(crate) fn audit(event: &'static str, actor: Uuid, course: Uuid) {
     tracing::info!(target: AUDIT_TARGET, event, actor_id = %actor, course_id = %course);
 }
 
