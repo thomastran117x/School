@@ -26,11 +26,16 @@
 //! (REDIS-02), the MySQL identity model and store (AUTH-01), and Argon2id
 //! password hashing.
 //!
-//! Credential routes (signup, login, verification and recovery) are behind the fail-closed `auth_ip` rate
-//! limit and also apply `auth_account`. Cookie routes are authorized by an
-//! unguessable 256-bit token and the CSRF header, so they keep only the general
-//! limit; a strict per-IP budget there would throttle users behind a shared
-//! campus NAT on every page load.
+//! Rate limits (AUTH-14), all failing closed when Redis is down:
+//!
+//! - Credential routes (signup, login, reauthenticate) and provider sign-in use
+//!   the strict per-IP `auth_ip` policy plus `auth_account` per address or user.
+//! - Email-link routes (verify, resend, forgot, reset) use `auth_recovery_ip`;
+//!   resend and forgot also use `auth_email` per address, on top of the outbox's
+//!   per-account cooldown.
+//! - Cookie routes (refresh, logout, logout-all) use `auth_refresh`, as generous
+//!   as general traffic: they are authorized by an unguessable 256-bit token and
+//!   the CSRF header, and a campus NAT refreshes for many users at once.
 
 // Some accessors and error labels are only exercised by tests.
 #[allow(dead_code, unused_imports)]
@@ -49,6 +54,8 @@ pub(crate) mod oidc;
 pub(crate) mod password;
 pub(crate) mod recovery;
 pub(crate) mod refresh_store;
+#[cfg(test)]
+mod security_tests;
 pub(crate) mod service;
 pub(crate) mod step_up;
 pub(crate) mod token;
@@ -65,23 +72,34 @@ use crate::{
 /// `route_layer` applies the strict per-IP policy only to matched credential
 /// routes, so probing unknown paths is not counted against it.
 pub(crate) fn router(limiter: &RateLimiter) -> Router<AppState> {
+    let policies = limiter.policies();
     let credentials = Router::new()
         .route("/signup", post(handlers::signup))
         .route("/login", post(handlers::login))
+        .route("/reauthenticate", post(handlers::reauthenticate))
+        .route_layer(from_fn_with_state(
+            limiter.ip_limit(policies.auth_ip),
+            limit_by_ip,
+        ));
+    let recovery = Router::new()
         .route("/verify-email", post(handlers::verify_email))
         .route("/resend-verification", post(handlers::resend_verification))
         .route("/forgot-password", post(handlers::forgot_password))
         .route("/reset-password", post(handlers::reset_password))
-        .route("/reauthenticate", post(handlers::reauthenticate))
         .route_layer(from_fn_with_state(
-            limiter.ip_limit(limiter.policies().auth_ip),
+            limiter.ip_limit(policies.auth_recovery_ip),
             limit_by_ip,
         ));
     let sessions = Router::new()
         .route("/refresh", post(handlers::refresh))
         .route("/logout", post(handlers::logout))
-        .route("/logout-all", post(handlers::logout_all));
+        .route("/logout-all", post(handlers::logout_all))
+        .route_layer(from_fn_with_state(
+            limiter.ip_limit(policies.auth_refresh),
+            limit_by_ip,
+        ));
     credentials
+        .merge(recovery)
         .merge(sessions)
         .nest("/oauth", oidc::router(limiter))
 }

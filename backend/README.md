@@ -132,6 +132,9 @@ Configuration comes from environment variables. For local Cargo runs, `dotenvy` 
 | `RATE_LIMIT_GENERAL_IP_CAPACITY` / `_REFILL_PER_MINUTE` | No | `120` / `120` | Per-IP burst size and refill rate for all traffic |
 | `RATE_LIMIT_AUTH_IP_CAPACITY` / `_REFILL_PER_MINUTE` | No | `10` / `6` | Per-IP limit for authentication routes; may not exceed the general limit |
 | `RATE_LIMIT_AUTH_ACCOUNT_CAPACITY` / `_REFILL_PER_MINUTE` | No | `5` / `1` | Per-account limit for authentication attempts |
+| `RATE_LIMIT_AUTH_REFRESH_IP_CAPACITY` / `_REFILL_PER_MINUTE` | No | `120` / `120` | Per-IP limit for refresh, logout and logout-all; may not exceed the general limit |
+| `RATE_LIMIT_AUTH_RECOVERY_IP_CAPACITY` / `_REFILL_PER_MINUTE` | No | `10` / `10` | Per-IP limit for verify-email, resend-verification, forgot-password and reset-password; may not exceed the general limit |
+| `RATE_LIMIT_AUTH_EMAIL_CAPACITY` / `_REFILL_PER_MINUTE` | No | `3` / `1` | Per-address limit for requests that send email (resend-verification, forgot-password) |
 | `RATE_LIMIT_FALLBACK_MAX_ENTRIES` | No | `10000` | Cap on in-process buckets used while Redis is down |
 | `TRUSTED_PROXY_CIDRS` | No | empty | Proxy IPs/CIDRs whose `X-Forwarded-For` is trusted; empty trusts no header |
 | `METRICS_ENABLED` | No | `true` | Start the Prometheus metrics listener |
@@ -165,7 +168,17 @@ The example environment explicitly disables MySQL TLS only for the localhost/iso
 Code: `crates/api/src/middleware/rate_limit/`. Each client IP (and, on auth routes, each account) owns a token bucket in Redis, updated by one atomic Lua script, so limits hold across every replica. A bucket allows a burst of `capacity` and refills continuously; idle buckets expire. Redis keys are `app:v1:ratelimit:<sha256>`, so raw IPs and account names never reach Redis, logs or metrics. Redis supplies the clock (`TIME`), so replica clock skew is irrelevant.
 
 - **Responses:** `429` (`rate_limited`) with `Retry-After` in whole seconds (rounded up, at least 1). `Retry-After` is exposed to cross-origin callers. `/health/*` is exempt.
-- **Policies:** `general_ip` applies to every request. `auth_ip` (per IP) and `auth_account` (per normalised account) are stricter and are applied by authentication routes: add `route_layer(from_fn_with_state(limiter.ip_limit(policies.auth_ip), limit_by_ip))` and call `limiter.check_account(&policies.auth_account, email)` after the body is validated (extractors consume the body, so a layer cannot see the account).
+- **Policies:** `general_ip` applies to every request. Authentication routes add stricter, fail-closed policies (AUTH-14):
+
+  | Policy | Key | Default | Routes |
+  | --- | --- | --- | --- |
+  | `auth_ip` | IP | 10 burst, 6/min | signup, login, reauthenticate, OAuth start and callback |
+  | `auth_account` | normalised address or user id | 5 burst, 1/min | signup, login (address); reauthenticate (user) |
+  | `auth_recovery_ip` | IP | 10 burst, 10/min | verify-email, resend-verification, forgot-password, reset-password |
+  | `auth_email` | normalised address | 3 burst, 1/min | resend-verification, forgot-password (on top of the outbox's per-account cooldown) |
+  | `auth_refresh` | IP | 120 burst, 120/min | refresh, logout, logout-all (as generous as general traffic, because a campus NAT refreshes for many users) |
+
+  Per-IP policies are added with `route_layer(from_fn_with_state(limiter.ip_limit(policy), limit_by_ip))`; per-account policies with `limiter.check_account(&policy, subject)` after the body is validated (extractors consume the body, so a layer cannot see the account). A router test (`features/auth/security_tests.rs`) sends every auth route through a limiter whose Redis is unreachable and requires `503` `rate_limit_unavailable`, so a route added without a fail-closed limit fails CI.
 - **Failure policy:** auth policies **fail closed** (`503` `rate_limit_unavailable` with `Retry-After`) when Redis errors or times out; this is not configurable and is never silent. The general policy degrades to a bounded in-process limiter (`RATE_LIMIT_FALLBACK_MAX_ENTRIES`; each replica enforces independently, so the cluster-wide limit is looser during an outage). When the table is full, new subjects are refused rather than evicting existing buckets, so a key flood cannot reset limits. Outages log at most one warning per 10 seconds.
 - **Trusted client IP:** the TCP peer is used by default. `X-Forwarded-For` is read only when the peer is in `TRUSTED_PROXY_CIDRS`, and then from the right: trusted hops are skipped and the first untrusted address is the client. Entries to its left are client-controlled and ignored. Malformed, oversized (over 2 KiB) or long (over 32 hops) headers fall back to the peer, which shares the proxy's bucket (strict). `X-Real-IP` and `Forwarded` are never read. IPv6 clients are bucketed per /64 and IPv4-mapped addresses are unwrapped. **Leave `TRUSTED_PROXY_CIDRS` empty unless every request reaches the API through proxies you control** and that overwrite or append to `X-Forwarded-For`; otherwise clients can spoof their address. If the proxy hides client addresses entirely, all traffic shares one bucket.
 - **Metrics:** `rate_limit_decisions_total{policy,outcome}`, `rate_limiter_redis_errors_total{kind}` and `rate_limiter_redis_duration_seconds`. See below.
@@ -306,7 +319,7 @@ Transactional email goes through an outbox, so a slow or failed SMTP relay never
 
 ### Authentication API
 
-Routes live in `crates/api/src/features/auth/` and are mounted below `/api/auth`. Credential routes (signup, login, and the verification and recovery routes) sit behind the fail-closed `auth_ip` limit and also consume one `auth_account` token for the normalized address. Cookie routes (refresh, logout) keep only the general limit: they are authorized by an unguessable 256-bit token plus the CSRF header, and a strict per-IP budget would throttle every user behind a shared campus NAT on each page load. Responses set `Cache-Control: no-store`. A MySQL or Redis outage returns `503` `service_unavailable`, and no partial state is left behind.
+Routes live in `crates/api/src/features/auth/` and are mounted below `/api/auth`. Every route has a fail-closed rate limit; see [Rate limiting](#rate-limiting) for which policy applies where. Responses set `Cache-Control: no-store`. A MySQL or Redis outage returns `503` `service_unavailable`, and no partial state is left behind.
 
 **Token transport.** The access token is returned in the JSON body. Browsers keep it in memory only and send it as `Authorization: Bearer`. The refresh token is never in a body; it travels only in the `school_refresh` cookie: `HttpOnly; Secure; SameSite=Strict; Path=/api/auth`, no `Domain`, and `Max-Age` set to the session lifetime. The browser calls the API origin directly with `credentials: "include"`. That requires:
 
@@ -363,7 +376,7 @@ Routes live in `crates/api/src/features/auth/` and are mounted below `/api/auth`
 
 - The frontend keeps the access token in memory. It refreshes shortly before `expires_in`, and once on page load to restore a session.
 - When refresh returns `401`, the session is over: send the user to sign in.
-- When it returns `503`, keep the user on the page and retry with backoff. The cookie is still valid, or was already replaced by the successor. If Redis stays down, users cannot refresh or log out, and must sign in again once it recovers if their session expired meanwhile.
+- When it returns `503` (`service_unavailable`, or `rate_limit_unavailable` when Redis is down before the limiter can answer), keep the user on the page and retry with backoff. The cookie is still valid, or was already replaced by the successor. If Redis stays down, users cannot refresh or log out, and must sign in again once it recovers if their session expired meanwhile.
 - Access tokens keep working during a Redis outage until they expire, because they are verified without Redis.
 
 **Email verification and password reset** (`features/auth/recovery.rs`). These routes take no cookie and need no CSRF header. They sit behind the fail-closed `auth_ip` limit, and the two that name an address also consume one `auth_account` token for it. Links are single-use, expire (`EMAIL_VERIFICATION_TTL_SECONDS`, default 24 hours; `PASSWORD_RESET_TTL_SECONDS`, default 30 minutes), are bound to one purpose, and stop working if the account's address changes or the account is closed. Requesting a new link invalidates the previous one.
@@ -682,6 +695,17 @@ The migration contract test uses the isolated Compose database to exercise clean
 ```bash
 bash scripts/test-migrations.sh
 ```
+
+## Production checklist (authentication)
+
+- **TLS everywhere.** Serve the API and frontend over HTTPS and set `HTTP_HTTPS_ENABLED=true` for HSTS. Keep `AUTH_REFRESH_COOKIE_SECURE=true` (it can only be turned off in development). Use `SMTP_TLS=starttls` or `tls`, and `rediss://` and `DATABASE_TLS_MODE=verify_identity` for datastores.
+- **CORS.** `CORS_ALLOWED_ORIGINS` lists the exact frontend origin(s), with `CORS_ALLOW_CREDENTIALS=true`. Wildcards are rejected. The frontend and API must share a registrable domain (for example `app.` and `api.` subdomains), because the refresh cookie is `SameSite=Strict`.
+- **Trusted proxies.** Set `TRUSTED_PROXY_CIDRS` to exactly the load balancers and reverse proxies in front of the API, and nothing else. Otherwise every client shares the proxy's rate-limit bucket, or clients can spoof `X-Forwarded-For`.
+- **Keys and secrets.** Generate a fresh `JWT_SIGNING_KEY` (the published development key is refused outside development) and keep `SMTP_PASSWORD`, `OAUTH_*_CLIENT_SECRET` and `METRICS_BEARER_TOKEN` in a secret store, never in `.env` files checked into Git.
+- **Providers.** Register `https://<api>/api/auth/oauth/google/callback` and `https://<api>/api/auth/oauth/microsoft/callback` exactly, set `FRONTEND_BASE_URL`, and list the same providers in the frontend's `NEXT_PUBLIC_OAUTH_PROVIDERS`. Register the Microsoft application for "Accounts in any organizational directory and personal Microsoft accounts". Enable the `auth_time` claim at both providers (Google: "Session age claims"; Microsoft: an ID token optional claim), or accounts without a password cannot delete themselves or change sign-in methods.
+- **Mail.** Point `SMTP_*` at a real provider with SPF, DKIM and DMARC for the `MAIL_FROM` domain. Run at least one `backend-api worker` replica, and alert on the dead-letter stream (`XLEN app:v1:mail_dead_letter:stream`).
+- **Redis.** Auth data (sessions, email tokens, step-up markers, OAuth transactions, the mail outbox) needs `noeviction` and AOF; see [docs/redis-operations.md](docs/redis-operations.md).
+- **Regression suite.** `bash scripts/integration-test.sh` exercises signup → verify (through Mailpit) → login → refresh → replay → logout → forgot/reset → reauthenticate → delete, plus throttling, CSRF and Redis/MySQL outages, without any real OAuth or email credentials.
 
 ## Quality checks
 

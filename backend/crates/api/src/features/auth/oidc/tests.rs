@@ -799,6 +799,86 @@ mod microsoft {
     }
 }
 
+/// Nothing secret or personal reaches the logs during sign-in (AUTH-14).
+#[tokio::test]
+async fn sign_in_logs_carry_no_codes_tokens_or_addresses() {
+    use std::io::Write;
+
+    #[derive(Clone, Default)]
+    struct Capture(Arc<Mutex<Vec<u8>>>);
+    impl Write for Capture {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(bytes);
+            Ok(bytes.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    let capture = Capture::default();
+    let writer = capture.clone();
+    let subscriber = tracing_subscriber::fmt()
+        .with_max_level(tracing::Level::TRACE)
+        .with_writer(move || writer.clone())
+        .finish();
+    let _guard = tracing::subscriber::set_default(subscriber);
+
+    let h = harness().await;
+    let mut secrets = Vec::new();
+    for overrides in [
+        json!({"email": "Secret.Person@example.com", "name": "Secret Person"}),
+        json!({"email": "Secret.Person@example.com", "nonce": "wrong"}),
+    ] {
+        let started = h
+            .service
+            .start(Provider::Google, Intent::SignIn, None)
+            .await
+            .unwrap();
+        let (code, state) = h.idp.authorize(&started.authorization_url, overrides);
+        secrets.extend([code.clone(), state.clone(), started.binding.clone()]);
+        let query: HashMap<String, String> = started
+            .authorization_url
+            .query_pairs()
+            .into_owned()
+            .collect();
+        secrets.push(query["nonce"].clone());
+        secrets.push(query["code_challenge"].clone());
+        let outcome = h
+            .service
+            .callback(
+                Provider::Google,
+                CallbackParams {
+                    code: Some(code),
+                    state: Some(state),
+                    ..CallbackParams::default()
+                },
+                Some(started.binding),
+            )
+            .await;
+        if let CallbackOutcome::SignedIn(session) = &outcome {
+            secrets.push(session.token.clone());
+        }
+    }
+
+    let logs = String::from_utf8(capture.0.lock().unwrap().clone()).unwrap();
+    assert!(logs.contains("signed in"), "the capture works: {logs}");
+    assert!(logs.contains("ID token rejected"), "{logs}");
+    for secret in secrets.iter().map(String::as_str).chain([
+        "Secret.Person",
+        "secret.person",
+        "Secret Person",
+        CLIENT_SECRET,
+        "eyJ",
+    ]) {
+        assert!(
+            !logs.contains(secret),
+            "{secret:?} leaked into the logs:
+{logs}"
+        );
+    }
+}
+
 /// The `reauthenticate` intent (step-up for sensitive operations).
 mod reauthentication {
     use super::*;

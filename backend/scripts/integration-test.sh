@@ -36,6 +36,9 @@ export RUST_LOG="backend_api=info"
 # The auth flow below signs in several times; keep its own calls under the limits.
 export RATE_LIMIT_AUTH_IP_CAPACITY="60"
 export RATE_LIMIT_AUTH_ACCOUNT_CAPACITY="30"
+# Email-link routes run several times per flow; the per-address email limit keeps
+# its default (3) so the throttling check below can reach it.
+export RATE_LIMIT_AUTH_RECOVERY_IP_CAPACITY="60"
 
 TEST_TMP_DIR="$(mktemp -d)"
 API_LOG="${TEST_TMP_DIR}/backend-api.log"
@@ -442,6 +445,16 @@ expect_status "$(post_json /api/auth/signup "{\"email\":\"${delete_email}\",\"pa
 login_body="${survivor_login_body}"
 sign_in
 
+echo "Verifying the per-address email limit throttles reset requests."
+throttled_email="throttled-$(date +%s%N)@example.com"
+for attempt in 1 2 3; do
+    expect_status "$(post_json /api/auth/forgot-password "{\"email\":\"${throttled_email}\"}")" "202" "reset request ${attempt}"
+done
+expect_status "$(post_json /api/auth/forgot-password "{\"email\":\"${throttled_email}\"}" \
+    --dump-header "${TEST_TMP_DIR}/email-limit-headers")" "429" "a fourth reset request for one address"
+grep -qi '^retry-after: [1-9]' "${TEST_TMP_DIR}/email-limit-headers"
+expect_status "$(post_json /api/auth/forgot-password '{"email":"someone-else@example.com"}')" "202" "another address is unaffected"
+
 echo "Verifying the general per-IP limit returns 429 with Retry-After."
 rate_limited=0
 for _ in $(seq 1 400); do
@@ -477,11 +490,19 @@ echo "Verifying refresh fails closed while Redis is down."
 # A well-formed but unknown token, so the store must ask Redis.
 expect_status "$(cookie_post /api/auth/refresh "school_refresh=$(printf 'A%.0s' {1..43})" \
     --dump-header "${TEST_TMP_DIR}/outage-headers")" "503" "a refresh during a Redis outage"
-grep -q '"service_unavailable"' "${RESPONSE_BODY}"
+# The refresh limiter fails closed before the session store is asked.
+grep -q '"rate_limit_unavailable"' "${RESPONSE_BODY}"
+grep -qi '^retry-after: [1-9]' "${TEST_TMP_DIR}/outage-headers"
 if grep -qi '^set-cookie:' "${TEST_TMP_DIR}/outage-headers"; then
     echo "A refresh during an outage must leave the cookie untouched." >&2
     exit 1
 fi
+
+echo "Verifying recovery and step-up routes fail closed while Redis is down."
+expect_status "$(post_json /api/auth/forgot-password '{"email":"outage@example.com"}')" "503" "a reset request during a Redis outage"
+grep -q '"rate_limit_unavailable"' "${RESPONSE_BODY}"
+expect_status "$(post_json /api/auth/verify-email "{\"token\":\"$(printf 'A%.0s' {1..43})\"}")" "503" "a verification during a Redis outage"
+expect_status "$(post_json /api/auth/reauthenticate '{"password":"x"}' --header "Authorization: Bearer ${ACCESS_TOKEN}")" "503" "a reauthentication during a Redis outage"
 
 echo "Verifying general traffic degrades to the local limiter while Redis is down."
 if [[ "$(request_status "http://127.0.0.1:${APP_PORT}/rate-limit-probe")" != "404" ]]; then
