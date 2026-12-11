@@ -55,6 +55,54 @@ impl SignupAccepted {
     };
 }
 
+/// Longest accepted one-time token. Real tokens are 43 characters; anything
+/// longer is rejected before a datastore is touched.
+const MAX_TOKEN_CHARS: u64 = 128;
+
+/// Body of `POST /api/auth/verify-email`.
+#[derive(Deserialize, Validate)]
+#[serde(deny_unknown_fields)]
+pub struct VerifyEmailRequest {
+    /// The token from the verification link's fragment.
+    #[validate(length(min = 1, max = MAX_TOKEN_CHARS))]
+    pub token: String,
+}
+
+/// Body of `POST /api/auth/resend-verification` and `POST /api/auth/forgot-password`.
+#[derive(Deserialize, Validate)]
+#[serde(deny_unknown_fields)]
+pub struct EmailRequest {
+    /// Email address; matched case-insensitively.
+    #[validate(custom(function = "valid_email"))]
+    pub email: String,
+}
+
+/// Body of `POST /api/auth/reset-password`.
+#[derive(Deserialize, Validate)]
+#[serde(deny_unknown_fields)]
+pub struct ResetPasswordRequest {
+    /// The token from the reset link's fragment.
+    #[validate(length(min = 1, max = MAX_TOKEN_CHARS))]
+    pub token: String,
+    /// New plaintext password checked against the password policy.
+    #[validate(custom(function = "password::validate_policy"))]
+    pub password: String,
+}
+
+/// Body of a `202 Accepted` response to a request that names an address.
+///
+/// It is identical whether or not the address belongs to an account.
+#[derive(Debug, Serialize)]
+pub struct RequestAccepted {
+    /// Always `accepted`.
+    pub status: &'static str,
+}
+
+impl RequestAccepted {
+    /// The single acknowledgement.
+    pub const ACCEPTED: Self = Self { status: "accepted" };
+}
+
 /// Body of `POST /api/auth/login`.
 ///
 /// The password is checked only for presence and size here; the signup policy

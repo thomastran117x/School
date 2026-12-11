@@ -16,7 +16,10 @@ use super::{
     cookie,
     csrf::CsrfProtected,
     identity::EmailAddress,
-    models::{LoginRequest, SignupAccepted, SignupRequest, TokenResponse},
+    models::{
+        EmailRequest, LoginRequest, RequestAccepted, ResetPasswordRequest, SignupAccepted,
+        SignupRequest, TokenResponse, VerifyEmailRequest,
+    },
     refresh_store::IssuedSession,
     service::{Login, RefreshError, Session, Signup},
 };
@@ -48,6 +51,64 @@ pub(super) async fn signup(
     Ok(no_store(
         (StatusCode::ACCEPTED, Json(SignupAccepted::PENDING)).into_response(),
     ))
+}
+
+/// `POST /api/auth/verify-email`: redeems a verification link.
+///
+/// Returns `204`, or `400 invalid_token` for an unknown, expired, used or
+/// mismatched link.
+pub(super) async fn verify_email(
+    State(state): State<AppState>,
+    ValidatedJson(request): ValidatedJson<VerifyEmailRequest>,
+) -> Result<Response, AppError> {
+    state.recovery.verify_email(&request.token).await?;
+    Ok(no_store(StatusCode::NO_CONTENT.into_response()))
+}
+
+/// `POST /api/auth/resend-verification`: queues a new verification link.
+///
+/// Returns `202 {"status":"accepted"}` for every valid address.
+pub(super) async fn resend_verification(
+    State(state): State<AppState>,
+    ValidatedJson(request): ValidatedJson<EmailRequest>,
+) -> Result<Response, AppError> {
+    let email = EmailAddress::parse(&request.email).map_err(|_| invalid_email())?;
+    limit_account(&state.rate_limiter, email.normalized()).await?;
+    state.recovery.resend_verification(&email).await?;
+    Ok(accepted())
+}
+
+/// `POST /api/auth/forgot-password`: queues a password-reset link.
+///
+/// Returns `202 {"status":"accepted"}` for every valid address.
+pub(super) async fn forgot_password(
+    State(state): State<AppState>,
+    ValidatedJson(request): ValidatedJson<EmailRequest>,
+) -> Result<Response, AppError> {
+    let email = EmailAddress::parse(&request.email).map_err(|_| invalid_email())?;
+    limit_account(&state.rate_limiter, email.normalized()).await?;
+    state.recovery.forgot_password(&email).await?;
+    Ok(accepted())
+}
+
+/// `POST /api/auth/reset-password`: redeems a reset link with a new password.
+///
+/// Returns `204` and ends every session of the account; `400 invalid_token` for
+/// an unusable link; `422` when the password breaks the policy.
+pub(super) async fn reset_password(
+    State(state): State<AppState>,
+    ValidatedJson(request): ValidatedJson<ResetPasswordRequest>,
+) -> Result<Response, AppError> {
+    state
+        .recovery
+        .reset_password(&request.token, request.password)
+        .await?;
+    Ok(no_store(StatusCode::NO_CONTENT.into_response()))
+}
+
+/// The uniform `202` for requests that name an address.
+fn accepted() -> Response {
+    no_store((StatusCode::ACCEPTED, Json(RequestAccepted::ACCEPTED)).into_response())
 }
 
 /// `POST /api/auth/login`: exchanges email and password for tokens.
@@ -225,6 +286,7 @@ mod tests {
         features::auth::{
             access_token::IssuedAccessToken,
             identity::{AccountStatus, Role},
+            recovery::{RecoveryError, RecoveryService},
             service::{AuthError, AuthService, tests::account},
         },
         state::test_support,
@@ -310,6 +372,7 @@ mod tests {
             token: token.to_owned(),
             family_id: "family".to_owned(),
             user_id: user_id.to_owned(),
+            session_version: 0,
             expires_in: Duration::from_secs(604_800),
         }
     }
@@ -759,5 +822,152 @@ mod tests {
         .await;
         assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
         assert!(auth.logouts_all.lock().unwrap().is_empty());
+    }
+
+    /// Records recovery calls and returns a configured outcome.
+    #[derive(Default)]
+    struct StubRecovery {
+        calls: Mutex<Vec<String>>,
+        outcome: Option<RecoveryError>,
+    }
+
+    #[async_trait]
+    impl RecoveryService for StubRecovery {
+        async fn verify_email(&self, token: &str) -> Result<(), RecoveryError> {
+            self.calls.lock().unwrap().push(format!("verify:{token}"));
+            self.outcome.map_or(Ok(()), Err)
+        }
+        async fn resend_verification(&self, email: &EmailAddress) -> Result<(), RecoveryError> {
+            self.calls
+                .lock()
+                .unwrap()
+                .push(format!("resend:{}", email.normalized()));
+            self.outcome.map_or(Ok(()), Err)
+        }
+        async fn forgot_password(&self, email: &EmailAddress) -> Result<(), RecoveryError> {
+            self.calls
+                .lock()
+                .unwrap()
+                .push(format!("forgot:{}", email.normalized()));
+            self.outcome.map_or(Ok(()), Err)
+        }
+        async fn reset_password(&self, token: &str, password: String) -> Result<(), RecoveryError> {
+            self.calls
+                .lock()
+                .unwrap()
+                .push(format!("reset:{token}:{}", password.len()));
+            self.outcome.map_or(Ok(()), Err)
+        }
+    }
+
+    async fn send_recovery(recovery: Arc<StubRecovery>, request: Request<Body>) -> Response {
+        let mut state = test_support::default_state().await;
+        state.recovery = recovery;
+        app::router(state).oneshot(request).await.unwrap()
+    }
+
+    #[tokio::test]
+    async fn verification_and_reset_return_no_content() {
+        let recovery = Arc::new(StubRecovery::default());
+        let verified = send_recovery(
+            recovery.clone(),
+            post_json("/api/auth/verify-email", &json!({"token": "abc"})),
+        )
+        .await;
+        assert_eq!(verified.status(), StatusCode::NO_CONTENT);
+        assert_eq!(verified.headers()[header::CACHE_CONTROL], "no-store");
+
+        let reset = send_recovery(
+            recovery.clone(),
+            post_json(
+                "/api/auth/reset-password",
+                &json!({"token": "abc", "password": "a long new passphrase"}),
+            ),
+        )
+        .await;
+        assert_eq!(reset.status(), StatusCode::NO_CONTENT);
+        assert_eq!(
+            *recovery.calls.lock().unwrap(),
+            ["verify:abc".to_owned(), "reset:abc:21".to_owned()]
+        );
+    }
+
+    #[tokio::test]
+    async fn unusable_links_return_invalid_token() {
+        for (path, body) in [
+            ("/api/auth/verify-email", json!({"token": "abc"})),
+            (
+                "/api/auth/reset-password",
+                json!({"token": "abc", "password": "a long new passphrase"}),
+            ),
+        ] {
+            let recovery = Arc::new(StubRecovery {
+                outcome: Some(RecoveryError::InvalidToken),
+                ..StubRecovery::default()
+            });
+            let response = send_recovery(recovery, post_json(path, &body)).await;
+            assert_eq!(response.status(), StatusCode::BAD_REQUEST, "{path}");
+            let body = json_body(response).await;
+            assert_eq!(body["error"]["code"], "invalid_token");
+        }
+    }
+
+    #[tokio::test]
+    async fn address_requests_are_accepted_uniformly() {
+        for path in ["/api/auth/resend-verification", "/api/auth/forgot-password"] {
+            let recovery = Arc::new(StubRecovery::default());
+            let response = send_recovery(
+                recovery.clone(),
+                post_json(path, &json!({"email": " Ada@Example.com "})),
+            )
+            .await;
+            assert_eq!(response.status(), StatusCode::ACCEPTED, "{path}");
+            assert_eq!(json_body(response).await, json!({"status": "accepted"}));
+            assert!(
+                recovery.calls.lock().unwrap()[0].ends_with(":ada@example.com"),
+                "the address is normalized"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn recovery_requests_are_validated() {
+        let cases = [
+            ("/api/auth/verify-email", json!({"token": ""})),
+            ("/api/auth/verify-email", json!({"token": "x".repeat(129)})),
+            ("/api/auth/verify-email", json!({"token": "a", "user": "b"})),
+            (
+                "/api/auth/forgot-password",
+                json!({"email": "not-an-email"}),
+            ),
+            (
+                "/api/auth/reset-password",
+                json!({"token": "abc", "password": "short"}),
+            ),
+        ];
+        for (path, body) in cases {
+            let recovery = Arc::new(StubRecovery::default());
+            let response = send_recovery(recovery.clone(), post_json(path, &body)).await;
+            assert_eq!(
+                response.status(),
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "{path} {body}"
+            );
+            assert!(recovery.calls.lock().unwrap().is_empty());
+        }
+    }
+
+    #[tokio::test]
+    async fn recovery_outages_return_service_unavailable() {
+        let recovery = Arc::new(StubRecovery {
+            outcome: Some(RecoveryError::Unavailable),
+            ..StubRecovery::default()
+        });
+        let response = send_recovery(
+            recovery,
+            post_json("/api/auth/forgot-password", &json!({"email": "a@b.co"})),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
     }
 }

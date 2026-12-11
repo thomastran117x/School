@@ -13,8 +13,9 @@ use std::fmt;
 
 use async_trait::async_trait;
 use sea_orm::{
-    ActiveValue, ColumnTrait, DbErr, EntityTrait, QueryFilter, SqlErr, TransactionTrait,
-    prelude::{DateTime, Uuid},
+    ActiveEnum, ActiveValue, ColumnTrait, DbErr, EntityTrait, QueryFilter, QuerySelect, SqlErr,
+    TransactionTrait,
+    prelude::{DateTime, Expr, Uuid},
 };
 use thiserror::Error;
 
@@ -52,6 +53,9 @@ pub struct UserAccount {
     pub email_verified: bool,
     /// Creation time (UTC).
     pub created_at: DateTime,
+    /// Version that new refresh sessions are bound to. Replacing the password
+    /// increments it, which ends every session opened before.
+    pub session_version: u32,
 }
 
 impl UserAccount {
@@ -78,6 +82,7 @@ impl From<user::Model> for UserAccount {
             status: model.account_status,
             email_verified: model.email_verified_at.is_some(),
             created_at: model.created_at,
+            session_version: model.session_version,
         }
     }
 }
@@ -133,6 +138,25 @@ pub trait IdentityStore: Send + Sync {
 
     /// Reads the current state of the account `id`.
     async fn find_user(&self, id: Uuid) -> Result<Option<UserAccount>, IdentityStoreError>;
+
+    /// Moves an `UNVERIFIED` account to `ACTIVE` and records the verification time.
+    ///
+    /// Returns whether the account changed; an account in any other state is left
+    /// untouched.
+    async fn mark_email_verified(&self, id: Uuid) -> Result<bool, IdentityStoreError>;
+
+    /// Replaces the password of a live account that has a local credential.
+    ///
+    /// Updates `password_changed_at` and increments the account's session version,
+    /// which outdates every refresh session. An `UNVERIFIED` account also becomes
+    /// `ACTIVE`, because the reset link proved control of the address. Returns
+    /// `false`, writing nothing, when the account is missing, closed or has no
+    /// password credential.
+    async fn replace_password(
+        &self,
+        id: Uuid,
+        password_hash: PasswordHash,
+    ) -> Result<bool, IdentityStoreError>;
 }
 
 /// [`IdentityStore`] backed by the shared MySQL pool.
@@ -191,6 +215,112 @@ impl IdentityStore for MySqlIdentityStore {
             .map(|user| user.map(UserAccount::from))
             .map_err(|error| unavailable("find_user", &error))
     }
+
+    async fn mark_email_verified(&self, id: Uuid) -> Result<bool, IdentityStoreError> {
+        self.database
+            .run(move |db| {
+                Box::pin(async move {
+                    verify_unverified(db, id)
+                        .await
+                        .map(|result| result.rows_affected > 0)
+                })
+            })
+            .await
+            .map_err(|error| unavailable("mark_email_verified", &error))
+    }
+
+    async fn replace_password(
+        &self,
+        id: Uuid,
+        password_hash: PasswordHash,
+    ) -> Result<bool, IdentityStoreError> {
+        self.database
+            .run(move |db| Box::pin(replace_password(db, id, password_hash)))
+            .await
+            .map_err(|error| unavailable("replace_password", &error))
+    }
+}
+
+/// `UPDATE users SET ACTIVE, email_verified_at = now WHERE id = ? AND UNVERIFIED`.
+async fn verify_unverified<C>(db: &C, id: Uuid) -> Result<sea_orm::UpdateResult, DbErr>
+where
+    C: sea_orm::ConnectionTrait,
+{
+    user::Entity::update_many()
+        .col_expr(
+            user::Column::AccountStatus,
+            Expr::value(AccountStatus::Active.into_value()),
+        )
+        .col_expr(
+            user::Column::EmailVerifiedAt,
+            Expr::cust("CURRENT_TIMESTAMP(6)"),
+        )
+        .filter(user::Column::Id.eq(id))
+        .filter(user::Column::AccountStatus.eq(AccountStatus::Unverified))
+        .exec(db)
+        .await
+}
+
+/// Replaces a live account's password hash and increments its session version in
+/// one transaction, locking the user row so a concurrent status change cannot
+/// interleave.
+///
+/// # Errors
+///
+/// Returns the `DbErr` of any failed statement, after rolling back.
+pub(crate) async fn replace_password<C>(
+    db: &C,
+    id: Uuid,
+    password_hash: PasswordHash,
+) -> Result<bool, DbErr>
+where
+    C: TransactionTrait,
+{
+    let txn = db.begin().await?;
+    let account = user::Entity::find_by_id(id)
+        .lock_exclusive()
+        .one(&txn)
+        .await?;
+    let Some(account) = account.filter(|account| {
+        matches!(
+            account.account_status,
+            AccountStatus::Unverified | AccountStatus::Active
+        )
+    }) else {
+        txn.rollback().await?;
+        return Ok(false);
+    };
+    let updated = local_credential::Entity::update_many()
+        .col_expr(
+            local_credential::Column::PasswordHash,
+            Expr::value(password_hash.expose().to_owned()),
+        )
+        .col_expr(
+            local_credential::Column::PasswordChangedAt,
+            Expr::cust("CURRENT_TIMESTAMP(6)"),
+        )
+        .filter(local_credential::Column::UserId.eq(id))
+        .exec(&txn)
+        .await?;
+    if updated.rows_affected == 0 {
+        txn.rollback().await?;
+        return Ok(false);
+    }
+    // Committed with the new hash, so a sign-in reads either both old values or
+    // both new ones.
+    user::Entity::update_many()
+        .col_expr(
+            user::Column::SessionVersion,
+            Expr::col(user::Column::SessionVersion).add(1),
+        )
+        .filter(user::Column::Id.eq(id))
+        .exec(&txn)
+        .await?;
+    if account.account_status == AccountStatus::Unverified {
+        verify_unverified(&txn, id).await?;
+    }
+    txn.commit().await?;
+    Ok(true)
 }
 
 /// Logs a sanitized datastore failure and maps it to the store error.
@@ -447,6 +577,103 @@ mod tests {
                 }
             }
             assert_eq!((created, taken), (1, 7));
+        }
+
+        /// A second valid Argon2id PHC string, distinct from [`HASH`].
+        const OTHER_HASH: &str = "$argon2id$v=19$m=19456,t=2,p=1$b3RoZXJzYWx0$bmV3aGFzaG5ld2hhc2g";
+
+        async fn create(store: &MySqlIdentityStore) -> Uuid {
+            let email = unique_email();
+            match store
+                .create_local_student(NewStudentAccount::new(&email, "Ada".to_owned()), hash())
+                .await
+                .expect("signup should succeed")
+            {
+                SignupOutcome::Created(id) => id,
+                other => panic!("expected a new account, got {other:?}"),
+            }
+        }
+
+        async fn credential(client: &DatabaseClient, id: Uuid) -> local_credential::Model {
+            client
+                .run(move |db| Box::pin(local_credential::Entity::find_by_id(id).one(db)))
+                .await
+                .expect("query should succeed")
+                .expect("credential exists")
+        }
+
+        #[tokio::test]
+        #[ignore = "requires the integration-test MySQL instance (DATABASE_URL)"]
+        async fn verification_activates_an_unverified_account_once() {
+            let client = client().await;
+            let store = MySqlIdentityStore::new(client.clone());
+            let id = create(&store).await;
+
+            assert!(store.mark_email_verified(id).await.unwrap());
+            let account = store.find_user(id).await.unwrap().unwrap();
+            assert_eq!(account.status, AccountStatus::Active);
+            assert!(account.email_verified);
+            assert!(
+                !store.mark_email_verified(id).await.unwrap(),
+                "an active account is left untouched"
+            );
+            assert!(!store.mark_email_verified(Uuid::now_v7()).await.unwrap());
+        }
+
+        #[tokio::test]
+        #[ignore = "requires the integration-test MySQL instance (DATABASE_URL)"]
+        async fn password_replacement_updates_the_hash_and_verifies_the_address() {
+            let client = client().await;
+            let store = MySqlIdentityStore::new(client.clone());
+            let id = create(&store).await;
+            let before = credential(&client, id).await;
+            let opened = store.find_user(id).await.unwrap().unwrap();
+            assert_eq!(opened.session_version, 0);
+
+            let replacement = PasswordHash::new(OTHER_HASH.to_owned()).unwrap();
+            assert!(store.replace_password(id, replacement).await.unwrap());
+
+            let after = credential(&client, id).await;
+            assert_eq!(after.password_hash.expose(), OTHER_HASH);
+            assert!(after.password_changed_at > before.password_changed_at);
+            let account = store.find_user(id).await.unwrap().unwrap();
+            assert_eq!(account.status, AccountStatus::Active);
+            assert_eq!(account.session_version, 1, "older sessions are outdated");
+
+            assert!(
+                !store
+                    .replace_password(Uuid::now_v7(), hash())
+                    .await
+                    .unwrap(),
+                "an unknown account has nothing to replace"
+            );
+        }
+
+        #[tokio::test]
+        #[ignore = "requires the integration-test MySQL instance (DATABASE_URL)"]
+        async fn password_replacement_refuses_closed_accounts() {
+            let client = client().await;
+            let store = MySqlIdentityStore::new(client.clone());
+            let id = create(&store).await;
+            client
+                .run(move |db| {
+                    Box::pin(async move {
+                        user::Entity::update_many()
+                            .col_expr(
+                                user::Column::AccountStatus,
+                                Expr::value(AccountStatus::Disabled.into_value()),
+                            )
+                            .filter(user::Column::Id.eq(id))
+                            .exec(db)
+                            .await
+                    })
+                })
+                .await
+                .unwrap();
+
+            let replacement = PasswordHash::new(OTHER_HASH.to_owned()).unwrap();
+            assert!(!store.replace_password(id, replacement).await.unwrap());
+            assert_eq!(credential(&client, id).await.password_hash.expose(), HASH);
         }
     }
 }

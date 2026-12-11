@@ -36,6 +36,10 @@ pub enum AppError {
     /// The request was well-formed but one or more fields are invalid.
     #[error("request validation failed")]
     UnprocessableEntity(Vec<FieldError>),
+    /// A one-time link (email verification or password reset) is unknown, expired,
+    /// already used or no longer matches the account. Causes are not distinguished.
+    #[error("invalid or expired token")]
+    InvalidToken,
     /// Authentication is missing or invalid.
     #[error("authentication required")]
     Unauthorized,
@@ -127,7 +131,7 @@ impl AppError {
     /// Returns the HTTP status code for this error.
     pub fn status(&self) -> StatusCode {
         match self {
-            Self::Validation(_) => StatusCode::BAD_REQUEST,
+            Self::Validation(_) | Self::InvalidToken => StatusCode::BAD_REQUEST,
             Self::UnprocessableEntity(_) => StatusCode::UNPROCESSABLE_ENTITY,
             Self::Unauthorized | Self::InvalidCredentials => StatusCode::UNAUTHORIZED,
             Self::Forbidden => StatusCode::FORBIDDEN,
@@ -148,6 +152,7 @@ impl AppError {
         match self {
             Self::Validation(_) => "validation_error",
             Self::UnprocessableEntity(_) => "validation_failed",
+            Self::InvalidToken => "invalid_token",
             Self::Unauthorized => "unauthorized",
             Self::InvalidCredentials => "invalid_credentials",
             Self::Forbidden => "forbidden",
@@ -167,6 +172,7 @@ impl AppError {
         match self {
             Self::Validation(message) | Self::Conflict(message) => message,
             Self::UnprocessableEntity(_) => "request validation failed",
+            Self::InvalidToken => "this link is invalid or has expired",
             Self::Unauthorized => "authentication required",
             Self::InvalidCredentials => "invalid email or password",
             Self::Forbidden => "forbidden",

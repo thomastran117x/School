@@ -8,8 +8,6 @@
 //!
 //! Neither email addresses nor raw tokens are written to Redis or to logs.
 
-// The producer half gains its callers (signup and recovery) in AUTH-13 (#39).
-#[allow(dead_code)]
 pub(crate) mod outbox;
 pub(crate) mod queue;
 pub(crate) mod sender;

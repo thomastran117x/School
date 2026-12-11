@@ -19,7 +19,10 @@ use super::{
     password::{PasswordError, PasswordHashing},
     refresh_store::{IssuedSession, RefreshSessionStore, RefreshStoreError, RotationOutcome},
 };
-use crate::error::AppError;
+use crate::{
+    error::AppError,
+    features::mail::outbox::{Enqueued, MailJob, MailKind, MailOutbox},
+};
 
 /// A validated public signup.
 pub struct Signup {
@@ -147,35 +150,54 @@ pub trait AuthService: Send + Sync {
     /// Rotation is a single atomic Redis script, so concurrent use of one token
     /// yields at most one successor. Presenting an already rotated token revokes
     /// its whole family. An account that may no longer sign in loses every
-    /// session.
+    /// session. A session opened before the password was last replaced is refused
+    /// and revoked.
     async fn refresh(&self, refresh_token: &str) -> Result<Session, RefreshError>;
 
     /// Revokes every refresh session of `user_id`.
     async fn logout_all(&self, user_id: Uuid) -> Result<(), AuthError>;
 }
 
-/// [`AuthService`] over MySQL identities, Argon2id, Redis sessions and JWTs.
+/// [`AuthService`] over MySQL identities, Argon2id, Redis sessions, JWTs and the
+/// mail outbox.
 pub struct DefaultAuthService {
     identities: Arc<dyn IdentityStore>,
     passwords: PasswordHashing,
     sessions: Arc<dyn RefreshSessionStore>,
     tokens: Arc<AccessTokenService>,
+    outbox: Arc<dyn MailOutbox>,
 }
 
 impl DefaultAuthService {
     /// Creates the service from its collaborators.
-    pub fn new(
+    pub(crate) fn new(
         identities: Arc<dyn IdentityStore>,
         passwords: PasswordHashing,
         sessions: Arc<dyn RefreshSessionStore>,
         tokens: Arc<AccessTokenService>,
+        outbox: Arc<dyn MailOutbox>,
     ) -> Self {
         Self {
             identities,
             passwords,
             sessions,
             tokens,
+            outbox,
         }
+    }
+}
+
+/// Queues a message without failing the request that triggered it.
+///
+/// The response must not depend on whether a message was queued: that would
+/// reveal whether an account exists, and the user can always ask again.
+pub(crate) async fn enqueue_quietly(outbox: &dyn MailOutbox, kind: MailKind, user_id: Uuid) {
+    match outbox.enqueue(MailJob { kind, user_id }).await {
+        Ok(Enqueued::Queued) => {}
+        Ok(Enqueued::CoolingDown) => {
+            tracing::info!(kind = kind.as_str(), %user_id, "mail suppressed by cooldown");
+        }
+        Err(_) => tracing::warn!(kind = kind.as_str(), %user_id, "mail could not be queued"),
     }
 }
 
@@ -188,11 +210,20 @@ impl AuthService for DefaultAuthService {
         let account = NewStudentAccount::new(&signup.email, signup.display_name);
         match self.identities.create_local_student(account, hash).await? {
             SignupOutcome::Created(user_id) => {
-                // Email verification delivery is added by AUTH-13 (#39).
                 tracing::info!(%user_id, "student account created");
+                enqueue_quietly(self.outbox.as_ref(), MailKind::VerifyEmail, user_id).await;
             }
             SignupOutcome::EmailTaken => {
                 tracing::info!("signup for an already registered email accepted without changes");
+                // Tell the real owner instead of the caller; the response is unchanged.
+                if let Some(existing) = self.identities.find_local_login(&signup.email).await? {
+                    enqueue_quietly(
+                        self.outbox.as_ref(),
+                        MailKind::AccountExists,
+                        existing.account.id,
+                    )
+                    .await;
+                }
             }
         }
         Ok(())
@@ -225,7 +256,13 @@ impl AuthService for DefaultAuthService {
             tracing::error!("access token signing failed");
             AuthError::Internal
         })?;
-        let refresh_token = self.sessions.issue(&account.id.to_string()).await?;
+        // `account` was read together with the hash just verified. If the password
+        // was replaced meanwhile, this version is outdated and the session can
+        // never be refreshed.
+        let refresh_token = self
+            .sessions
+            .issue(&account.id.to_string(), account.session_version)
+            .await?;
         tracing::info!(user_id = %account.id, "user signed in");
         Ok(Session {
             access_token,
@@ -280,6 +317,21 @@ impl AuthService for DefaultAuthService {
             tracing::info!(%user_id, "refresh refused for an account that may not sign in");
             return Err(RefreshError::Rejected);
         };
+        if successor.session_version != account.session_version {
+            // Opened with a password that has since been replaced. Sessions opened
+            // with the new password are unaffected. A failed revocation is
+            // harmless: the versions can never match again.
+            if self
+                .sessions
+                .revoke_session(&successor.token)
+                .await
+                .is_err()
+            {
+                tracing::warn!(%user_id, "could not revoke an outdated session");
+            }
+            tracing::info!(%user_id, "refresh refused for a session older than the password");
+            return Err(RefreshError::Rejected);
+        }
 
         let access_token = self.tokens.issue(account.id, account.role).map_err(|_| {
             tracing::error!("access token signing failed");
@@ -312,9 +364,12 @@ pub(crate) mod tests {
     use super::*;
     use crate::{
         config::Settings,
-        features::auth::{
-            identity::{AccountStatus, PasswordHash, Role},
-            refresh_store::RotationOutcome,
+        features::{
+            auth::{
+                identity::{AccountStatus, PasswordHash, Role},
+                refresh_store::RotationOutcome,
+            },
+            mail::outbox::tests::FakeOutbox,
         },
     };
 
@@ -357,6 +412,7 @@ pub(crate) mod tests {
             status,
             email_verified: status == AccountStatus::Active,
             created_at: DateTime::default(),
+            session_version: 0,
         }
     }
 
@@ -412,6 +468,48 @@ pub(crate) mod tests {
                 .find(|(account, _)| account.id == id)
                 .map(|(account, _)| account.clone()))
         }
+
+        async fn mark_email_verified(&self, id: Uuid) -> Result<bool, IdentityStoreError> {
+            if self.unavailable {
+                return Err(IdentityStoreError::Unavailable);
+            }
+            let mut accounts = self.accounts.lock().unwrap();
+            let Some((account, _)) = accounts.values_mut().find(|(account, _)| account.id == id)
+            else {
+                return Ok(false);
+            };
+            if account.status != AccountStatus::Unverified {
+                return Ok(false);
+            }
+            account.status = AccountStatus::Active;
+            account.email_verified = true;
+            Ok(true)
+        }
+
+        async fn replace_password(
+            &self,
+            id: Uuid,
+            password_hash: PasswordHash,
+        ) -> Result<bool, IdentityStoreError> {
+            if self.unavailable {
+                return Err(IdentityStoreError::Unavailable);
+            }
+            let mut accounts = self.accounts.lock().unwrap();
+            let Some((account, hash)) = accounts.values_mut().find(|(account, _)| account.id == id)
+            else {
+                return Ok(false);
+            };
+            if !account.can_sign_in() || hash.is_none() {
+                return Ok(false);
+            }
+            *hash = Some(password_hash);
+            account.session_version += 1;
+            if account.status == AccountStatus::Unverified {
+                account.status = AccountStatus::Active;
+                account.email_verified = true;
+            }
+            Ok(true)
+        }
     }
 
     /// In-memory refresh store recording calls.
@@ -431,7 +529,11 @@ pub(crate) mod tests {
 
     #[async_trait]
     impl RefreshSessionStore for FakeSessions {
-        async fn issue(&self, user_id: &str) -> Result<IssuedSession, RefreshStoreError> {
+        async fn issue(
+            &self,
+            user_id: &str,
+            session_version: u32,
+        ) -> Result<IssuedSession, RefreshStoreError> {
             if self.unavailable {
                 return Err(RefreshStoreError::Unavailable);
             }
@@ -440,6 +542,7 @@ pub(crate) mod tests {
                 token: format!("refresh-{}", Uuid::new_v4().simple()),
                 family_id: "family".to_owned(),
                 user_id: user_id.to_owned(),
+                session_version,
                 expires_in: Duration::from_secs(604_800),
             })
         }
@@ -478,22 +581,26 @@ pub(crate) mod tests {
     struct Fixture {
         identities: Arc<FakeIdentityStore>,
         sessions: Arc<FakeSessions>,
+        outbox: Arc<FakeOutbox>,
         service: DefaultAuthService,
     }
 
     fn fixture(identities: FakeIdentityStore, sessions: FakeSessions) -> Fixture {
         let identities = Arc::new(identities);
         let sessions = Arc::new(sessions);
+        let outbox = Arc::new(FakeOutbox::default());
         let tokens = Arc::new(AccessTokenService::new(&Settings::for_tests().jwt));
         let service = DefaultAuthService::new(
             identities.clone(),
             PasswordHashing::new(),
             sessions.clone(),
             tokens,
+            outbox.clone(),
         );
         Fixture {
             identities,
             sessions,
+            outbox,
             service,
         }
     }
@@ -529,8 +636,36 @@ pub(crate) mod tests {
 
         let accounts = f.identities.accounts.lock().unwrap();
         assert_eq!(accounts.len(), 1);
-        let (_, stored) = &accounts["ada@example.com"];
+        let (account, stored) = &accounts["ada@example.com"];
         assert!(stored.as_ref().unwrap().expose().starts_with("$argon2id$"));
+
+        // The new account is sent a verification link; the duplicate attempt
+        // notifies the existing owner instead of the caller.
+        let jobs = f.outbox.jobs.lock().unwrap();
+        assert_eq!(
+            *jobs,
+            vec![
+                MailJob {
+                    kind: MailKind::VerifyEmail,
+                    user_id: account.id
+                },
+                MailJob {
+                    kind: MailKind::AccountExists,
+                    user_id: account.id
+                },
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn signup_succeeds_when_mail_cannot_be_queued() {
+        let mut f = fixture(FakeIdentityStore::default(), FakeSessions::default());
+        f.service.outbox = Arc::new(FakeOutbox {
+            unavailable: true,
+            ..FakeOutbox::default()
+        });
+        assert_eq!(f.service.signup(signup("ada@example.com")).await, Ok(()));
+        assert_eq!(f.identities.accounts.lock().unwrap().len(), 1);
     }
 
     #[tokio::test]
@@ -655,6 +790,7 @@ pub(crate) mod tests {
             token: "successor-token".to_owned(),
             family_id: "family".to_owned(),
             user_id: user_id.to_owned(),
+            session_version: 0,
             expires_in: Duration::from_secs(600),
         }
     }
@@ -697,6 +833,55 @@ pub(crate) mod tests {
             );
             assert_eq!(*f.sessions.revoked_users.lock().unwrap(), [id.to_string()]);
         }
+    }
+
+    #[tokio::test]
+    async fn a_login_that_raced_a_password_reset_cannot_be_refreshed() {
+        let f = fixture(FakeIdentityStore::default(), FakeSessions::default());
+        let id = f.identities.insert(
+            "ada@example.com",
+            AccountStatus::Active,
+            Role::Student,
+            Some(hash(PASSWORD).await),
+        );
+        // The login read the old credential; its session is created only after the
+        // reset has replaced the password and revoked every session it could see.
+        let raced = f
+            .service
+            .login(login("ada@example.com", PASSWORD))
+            .await
+            .unwrap();
+        assert!(
+            f.identities
+                .replace_password(id, hash("a brand new passphrase").await)
+                .await
+                .unwrap()
+        );
+        *f.sessions.rotation.lock().unwrap() =
+            Some(RotationOutcome::Rotated(raced.refresh_token.clone()));
+        assert!(matches!(
+            f.service.refresh("old").await,
+            Err(RefreshError::Rejected)
+        ));
+        assert_eq!(
+            *f.sessions.revoked.lock().unwrap(),
+            [raced.refresh_token.token]
+        );
+        assert!(
+            f.sessions.revoked_users.lock().unwrap().is_empty(),
+            "sessions opened with the new password stay"
+        );
+
+        // A sign-in with the new password is bound to the new version and works.
+        let current = f
+            .service
+            .login(login("ada@example.com", "a brand new passphrase"))
+            .await
+            .unwrap();
+        assert_eq!(current.refresh_token.session_version, 1);
+        *f.sessions.rotation.lock().unwrap() =
+            Some(RotationOutcome::Rotated(current.refresh_token));
+        assert!(f.service.refresh("old").await.is_ok());
     }
 
     #[tokio::test]
@@ -917,6 +1102,7 @@ pub(crate) mod tests {
                 PasswordHashing::new(),
                 sessions.clone(),
                 Arc::new(AccessTokenService::new(&Settings::for_tests().jwt)),
+                Arc::new(FakeOutbox::default()),
             );
             (service, sessions)
         }

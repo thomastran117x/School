@@ -21,8 +21,8 @@ use crate::{
     config::Settings,
     features::{
         auth::{
-            access_token::AccessTokenService, refresh_store::RefreshSessionStore,
-            service::AuthService,
+            access_token::AccessTokenService, recovery::RecoveryService,
+            refresh_store::RefreshSessionStore, service::AuthService,
         },
         courses::cache::CourseCache,
         health::HealthService,
@@ -56,6 +56,8 @@ pub struct AppState {
     pub(crate) access_tokens: Arc<AccessTokenService>,
     /// Authentication use cases (signup, login, refresh, logout).
     pub(crate) auth: Arc<dyn AuthService>,
+    /// Email verification and password recovery use cases.
+    pub(crate) recovery: Arc<dyn RecoveryService>,
     /// User use cases (current profile).
     pub(crate) users: Arc<dyn UserService>,
     /// Fail-open Redis cache for course catalogue reads.
@@ -87,6 +89,8 @@ pub(crate) struct AppStateParts {
     pub(crate) access_tokens: Arc<AccessTokenService>,
     /// Authentication service implementation.
     pub(crate) auth: Arc<dyn AuthService>,
+    /// Recovery service implementation.
+    pub(crate) recovery: Arc<dyn RecoveryService>,
     /// User service implementation.
     pub(crate) users: Arc<dyn UserService>,
     /// Course catalogue cache.
@@ -109,6 +113,7 @@ impl AppState {
             refresh_sessions: parts.refresh_sessions,
             access_tokens: parts.access_tokens,
             auth: parts.auth,
+            recovery: parts.recovery,
             users: parts.users,
             course_cache: parts.course_cache,
             metrics: parts.metrics,
@@ -165,12 +170,14 @@ pub(crate) mod test_support {
         },
         features::{
             auth::{
-                access_token::AccessTokenService, identity::MySqlIdentityStore,
-                password::PasswordHashing, refresh_store::RedisRefreshSessionStore,
+                access_token::AccessTokenService, email_token::RedisEmailTokenStore,
+                identity::MySqlIdentityStore, password::PasswordHashing,
+                recovery::DefaultRecoveryService, refresh_store::RedisRefreshSessionStore,
                 service::DefaultAuthService,
             },
             courses::cache::CourseCache,
             health::{DependencyState, DependencyStatuses, HealthService, ReadinessReport},
+            mail::outbox::RedisMailOutbox,
             users::service::DefaultUserService,
         },
         infrastructure::{DatabaseClient, RedisClient},
@@ -226,11 +233,23 @@ pub(crate) mod test_support {
         let settings = Settings::for_tests();
         let access_tokens = Arc::new(AccessTokenService::new(&settings.jwt));
         let identities = Arc::new(MySqlIdentityStore::new(database.clone()));
+        let outbox = Arc::new(RedisMailOutbox::new(redis.clone()));
         let auth = Arc::new(DefaultAuthService::new(
             identities.clone(),
             PasswordHashing::new(),
             refresh_sessions.clone(),
             access_tokens.clone(),
+            outbox.clone(),
+        ));
+        let recovery = Arc::new(DefaultRecoveryService::new(
+            identities.clone(),
+            Arc::new(RedisEmailTokenStore::new(
+                redis.clone(),
+                settings.email_tokens,
+            )),
+            outbox,
+            PasswordHashing::new(),
+            refresh_sessions.clone(),
         ));
         let users = Arc::new(DefaultUserService::new(identities));
         let metrics = Metrics::new().expect("fixed metric buckets are valid");
@@ -252,6 +271,7 @@ pub(crate) mod test_support {
             refresh_sessions,
             access_tokens,
             auth,
+            recovery,
             users,
             course_cache,
             metrics,

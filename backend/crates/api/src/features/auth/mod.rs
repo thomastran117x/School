@@ -7,6 +7,9 @@
 //! - `POST /refresh` rotates the refresh cookie and issues a new access token
 //!   (AUTH-07).
 //! - `POST /logout-all` revokes every session of the bearer (AUTH-07).
+//! - `POST /verify-email`, `/resend-verification`, `/forgot-password` and
+//!   `/reset-password` verify addresses and recover passwords through one-time
+//!   email links (AUTH-13).
 //!
 //! Authorization guards for every protected route live in
 //! [`guard`](crate::features::auth::guard)
@@ -17,7 +20,7 @@
 //! (REDIS-02), the MySQL identity model and store (AUTH-01), and Argon2id
 //! password hashing.
 //!
-//! Credential routes (signup, login) are behind the fail-closed `auth_ip` rate
+//! Credential routes (signup, login, verification and recovery) are behind the fail-closed `auth_ip` rate
 //! limit and also apply `auth_account`. Cookie routes are authorized by an
 //! unguessable 256-bit token and the CSRF header, so they keep only the general
 //! limit; a strict per-IP budget there would throttle users behind a shared
@@ -28,7 +31,6 @@
 pub(crate) mod access_token;
 mod cookie;
 mod csrf;
-// Tokens are minted by the mail worker; redemption arrives with AUTH-13 (#39).
 pub(crate) mod email_token;
 // Role guards have no production caller until course and admin routes land
 // (#14, #117, #123).
@@ -40,6 +42,7 @@ mod handlers;
 pub(crate) mod identity;
 mod models;
 pub(crate) mod password;
+pub(crate) mod recovery;
 pub(crate) mod refresh_store;
 pub(crate) mod service;
 pub(crate) mod token;
@@ -59,6 +62,10 @@ pub(crate) fn router(limiter: &RateLimiter) -> Router<AppState> {
     let credentials = Router::new()
         .route("/signup", post(handlers::signup))
         .route("/login", post(handlers::login))
+        .route("/verify-email", post(handlers::verify_email))
+        .route("/resend-verification", post(handlers::resend_verification))
+        .route("/forgot-password", post(handlers::forgot_password))
+        .route("/reset-password", post(handlers::reset_password))
         .route_layer(from_fn_with_state(
             limiter.ip_limit(limiter.policies().auth_ip),
             limit_by_ip,

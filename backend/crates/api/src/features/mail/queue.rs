@@ -481,5 +481,37 @@ mod tests {
             assert_eq!(read[0].job, None);
             reset(&redis).await;
         }
+
+        #[tokio::test]
+        #[ignore = "requires the integration-test Redis service"]
+        async fn a_cooldown_suppresses_repeated_messages_to_one_account() {
+            use crate::features::mail::outbox::Enqueued;
+
+            let redis = redis().await;
+            reset(&redis).await;
+            let outbox = RedisMailOutbox::new(redis.clone());
+            let notice = job(MailKind::AccountExists);
+            assert_eq!(outbox.enqueue(notice).await.unwrap(), Enqueued::Queued);
+            assert_eq!(outbox.enqueue(notice).await.unwrap(), Enqueued::CoolingDown);
+            // Another kind, or another account, has its own cooldown.
+            let reset_link = MailJob {
+                kind: MailKind::PasswordReset,
+                user_id: notice.user_id,
+            };
+            assert_eq!(outbox.enqueue(reset_link).await.unwrap(), Enqueued::Queued);
+            assert_eq!(
+                outbox.enqueue(job(MailKind::AccountExists)).await.unwrap(),
+                Enqueued::Queued
+            );
+
+            let queue = RedisMailQueue::new(redis.clone());
+            queue.ensure_group().await.unwrap();
+            let read = queue
+                .read_new("worker-a", 10, Duration::from_millis(100))
+                .await
+                .unwrap();
+            assert_eq!(read.len(), 3);
+            reset(&redis).await;
+        }
     }
 }

@@ -48,6 +48,9 @@ pub enum KeyNamespace {
     /// Pointer from a user and purpose to that user's current email token, so a new
     /// token replaces the previous one. Default TTL: 24 hours.
     EmailTokenUser,
+    /// Per-user, per-kind send cooldown that stops one inbox being flooded.
+    /// Default TTL: 15 minutes.
+    MailCooldown,
 }
 
 impl KeyNamespace {
@@ -66,6 +69,7 @@ impl KeyNamespace {
             Self::MailDeadLetter => "mail_dead_letter",
             Self::EmailToken => "email_token",
             Self::EmailTokenUser => "email_token_user",
+            Self::MailCooldown => "mail_cooldown",
         }
     }
 
@@ -81,6 +85,7 @@ impl KeyNamespace {
                 Duration::from_secs(30 * 24 * 60 * 60)
             }
             Self::EmailToken | Self::EmailTokenUser => Duration::from_secs(24 * 60 * 60),
+            Self::MailCooldown => Duration::from_secs(15 * 60),
         }
     }
 }
@@ -174,6 +179,7 @@ mod tests {
             KeyNamespace::MailDeadLetter,
             KeyNamespace::EmailToken,
             KeyNamespace::EmailTokenUser,
+            KeyNamespace::MailCooldown,
         ] {
             assert!(namespace.default_ttl() > Duration::ZERO);
             assert!(namespace.default_ttl() <= MAX_TTL);
