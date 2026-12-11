@@ -16,8 +16,8 @@ use super::{
     access::{CourseAccess, audit},
     dto::{
         CourseResponse, CreateCourseRequest, CreateJoinCodeRequest, JoinCodeEnvelope,
-        JoinCodeResponse, JoinCourseRequest, JoinCourseResponse, MyCourseResponse, MyCoursesQuery,
-        UpdateCourseRequest,
+        JoinCodeResponse, JoinCourseRequest, JoinCourseResponse, MemberResponse, MyCourseResponse,
+        MyCoursesQuery, RosterQuery, UpdateCourseRequest,
     },
     models::now_utc,
     page::{PageRequest, PageResponse},
@@ -208,11 +208,52 @@ pub(super) async fn disable_join_code(
     let course = access.course().id;
     state.courses.disable_join_code(course).await?;
     audit("join_code_disabled", access.account().id, course);
+    Ok(no_content())
+}
+
+/// `GET /api/courses/{course_id}/members`: who teaches and takes the course.
+///
+/// Every member may list it; only managers also see email addresses. Instructors
+/// come first, then members by join time. Deleted accounts are left out.
+pub(super) async fn members(
+    State(state): State<AppState>,
+    access: CourseAccess,
+    ValidatedQuery(query): ValidatedQuery<RosterQuery>,
+) -> Result<Response, AppError> {
+    let page = PageRequest::new(query.limit, query.cursor.as_deref())?;
+    let roster = state
+        .courses
+        .roster(access.course().id, query.role, page)
+        .await?;
+    let with_email = access.can_manage();
+    Ok(no_store(PageResponse::new(roster, |member| {
+        MemberResponse::new(member, with_email)
+    })))
+}
+
+/// `POST /api/courses/{course_id}/leave`: ends the caller's own membership.
+///
+/// `204`. `409 owner_must_remain` for the owner, `409 course_archived` for an
+/// archived course, `403` for an administrator who is not a member.
+pub(super) async fn leave(
+    State(state): State<AppState>,
+    access: CourseAccess,
+) -> Result<Response, AppError> {
+    access.require_member()?;
+    access.require_writable()?;
+    let (course, user) = (access.course().id, access.account().id);
+    state.courses.leave(course, user).await?;
+    audit("course_left", user, course);
+    Ok(no_content())
+}
+
+/// An empty `204` that must never be cached.
+fn no_content() -> Response {
     let mut response = StatusCode::NO_CONTENT.into_response();
     response
         .headers_mut()
         .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
-    Ok(response)
+    response
 }
 
 /// `POST /api/courses/join`: joins the course a code opens, as a student.
@@ -790,6 +831,86 @@ mod tests {
         assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
         assert_eq!(body["error"]["code"], "rate_limit_unavailable");
         assert_eq!(f.courses.roles.lock().unwrap().len(), 1, "nobody joined");
+    }
+
+    #[tokio::test]
+    async fn rosters_show_email_addresses_only_to_managers() {
+        let f = fixture().await;
+        let id = f.courses.insert(f.teacher, CourseStatus::Published);
+        f.courses.enrol(id, f.learner, CourseRole::Student);
+        let path = format!("/api/courses/{id}/members");
+        for (user, sees_email) in [(f.teacher, true), (f.admin, true), (f.learner, false)] {
+            let (status, body) = get(&f, &path, user).await;
+            assert_eq!(status, StatusCode::OK);
+            let items = body["items"].as_array().unwrap();
+            assert_eq!(items.len(), 2);
+            for item in items {
+                assert_eq!(item["display_name"], "Member");
+                assert_eq!(item.get("email").is_some(), sees_email);
+                assert!(item.get("status").is_none());
+            }
+        }
+        let (_, body) = get(&f, &format!("{path}?role=STUDENT"), f.learner).await;
+        assert_eq!(body["items"].as_array().unwrap().len(), 1);
+        assert_eq!(body["items"][0]["user_id"], f.learner.to_string());
+    }
+
+    #[tokio::test]
+    async fn rosters_are_hidden_from_nonmembers_and_validate_queries() {
+        let f = fixture().await;
+        let id = f.courses.insert(f.teacher, CourseStatus::Published);
+        let path = format!("/api/courses/{id}/members");
+        for user in [f.outsider, f.learner] {
+            let (status, body) = get(&f, &path, user).await;
+            assert_eq!(status, StatusCode::NOT_FOUND);
+            assert!(body.get("items").is_none());
+        }
+        let (status, _) = call(&f, Method::GET, &path, None, None).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+        for (query, expected) in [
+            ("limit=500", StatusCode::UNPROCESSABLE_ENTITY),
+            ("role=OWNER", StatusCode::BAD_REQUEST),
+            ("cursor=x", StatusCode::BAD_REQUEST),
+        ] {
+            let (status, _) = get(&f, &format!("{path}?{query}"), f.teacher).await;
+            assert_eq!(status, expected, "{query}");
+        }
+    }
+
+    #[tokio::test]
+    async fn students_leave_once_and_lose_access() {
+        let f = fixture().await;
+        let id = f.courses.insert(f.teacher, CourseStatus::Published);
+        f.courses.enrol(id, f.learner, CourseRole::Student);
+        let path = format!("/api/courses/{id}/leave");
+        let (status, _) = post(&f, &path, f.learner, None).await;
+        assert_eq!(status, StatusCode::NO_CONTENT);
+        for (method, path) in [
+            (Method::POST, path),
+            (Method::GET, format!("/api/courses/{id}")),
+        ] {
+            let (status, _) = call(&f, method, &path, Some(f.learner), None).await;
+            assert_eq!(status, StatusCode::NOT_FOUND);
+        }
+    }
+
+    #[tokio::test]
+    async fn owners_admins_and_members_of_archived_courses_cannot_leave() {
+        let f = fixture().await;
+        let open = f.courses.insert(f.teacher, CourseStatus::Published);
+        let archived = f.courses.insert(f.teacher, CourseStatus::Archived);
+        f.courses.enrol(archived, f.learner, CourseRole::Student);
+        for (course, user, expected, code) in [
+            (open, f.teacher, StatusCode::CONFLICT, "owner_must_remain"),
+            (open, f.admin, StatusCode::FORBIDDEN, "forbidden"),
+            (archived, f.learner, StatusCode::CONFLICT, "course_archived"),
+        ] {
+            let path = format!("/api/courses/{course}/leave");
+            let (status, body) = post(&f, &path, user, None).await;
+            assert_eq!(status, expected);
+            assert_eq!(body["error"]["code"], code);
+        }
+        assert_eq!(f.courses.roles.lock().unwrap().len(), 3);
     }
 
     #[tokio::test]
