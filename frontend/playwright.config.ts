@@ -13,6 +13,8 @@ export default defineConfig({
   projects: [{ name: "chromium", use: { ...devices["Desktop Chrome"] } }],
   webServer: {
     command: "npm run build && npm run start",
+    // Build with both provider buttons so their flows can be exercised.
+    env: { NEXT_PUBLIC_OAUTH_PROVIDERS: "google,microsoft" },
     url: baseURL,
     reuseExistingServer: !process.env.CI,
     timeout: 180_000,
