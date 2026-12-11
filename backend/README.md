@@ -455,7 +455,7 @@ The operation that needs the marker spends it, so one reauthentication authorize
 - **`PUT /api/admin/users/{id}/instructor`** grants the role and **`DELETE /api/admin/users/{id}/instructor`** revokes it. Both return `204` and are idempotent. `404` for a missing or closed account; `409` `email_unverified` when granting to an unverified account; `409` `administrator_role` when the target is an administrator, whose role no endpoint can change.
 - **Effect.** A change applies to the next request, because course creation reads the role from MySQL. The `role` in the user's access token catches up at the next refresh.
 - **Revocation policy.** Revoking stops the user from creating courses. Their course memberships are untouched, so they keep teaching the courses they are an `INSTRUCTOR` member of.
-- **Audit trail.** Each actual change writes one `account_role_changes` row (account, administrator, old and new role, time) in the same transaction, plus an `audit` log event with the same ids. A request that changes nothing records nothing.
+- **Audit trail.** Each actual change writes one `account_role_changes` row (account, administrator, old and new role, time) in the same transaction, plus an `audit` log event with the same ids. A request that changes nothing records nothing. All audit events use the log target `backend_api::audit`, which the default `RUST_LOG` includes; keep it at `info` or lower, and route or retain it separately if you need a longer trail.
 - **First administrator.** Administrators are provisioned out-of-band: sign up, verify the address, then run `UPDATE users SET role = 'ADMIN' WHERE normalized_email = '<address>';` against MySQL.
 
 ### Authorization
