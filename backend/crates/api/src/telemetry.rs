@@ -28,6 +28,14 @@ use tracing_subscriber::{
 
 use crate::config::{Environment, Settings};
 
+/// Target of security-relevant events, such as role changes and administrator
+/// overrides.
+///
+/// It sits below the crate's own target, so any `RUST_LOG` that enables
+/// `backend_api=info`, as the default does, includes audit events. Log pipelines
+/// can route on it.
+pub const AUDIT_TARGET: &str = "backend_api::audit";
+
 /// Replacement text for redacted values.
 const REDACTED: &str = "[REDACTED]";
 
@@ -228,6 +236,24 @@ mod tests {
         tracing::subscriber::with_default(subscriber, emit);
         let bytes = sink.0.lock().unwrap().clone();
         String::from_utf8(bytes).unwrap()
+    }
+
+    #[test]
+    fn the_default_log_filter_keeps_audit_events() {
+        let sink = Capture::default();
+        let writer = sink.clone();
+        let filter = Settings::for_tests().log_filter;
+        let subscriber = tracing_subscriber::registry()
+            .with(EnvFilter::new(&filter))
+            .with(build_layer(Environment::Production, "svc", move || {
+                writer.clone()
+            }));
+        tracing::subscriber::with_default(subscriber, || {
+            tracing::info!(target: AUDIT_TARGET, event = "instructor_granted", user_id = "u-1");
+        });
+        let output = String::from_utf8(sink.0.lock().unwrap().clone()).unwrap();
+        assert!(output.contains("instructor_granted"), "{filter}: {output}");
+        assert!(output.contains("u-1"), "ids must not be redacted: {output}");
     }
 
     #[test]
