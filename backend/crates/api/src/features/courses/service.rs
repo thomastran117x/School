@@ -10,7 +10,12 @@ use async_trait::async_trait;
 use sea_orm::prelude::Uuid;
 use thiserror::Error;
 
-use super::{entities::course, membership::CourseRole, store};
+use super::{
+    entities::course,
+    membership::CourseRole,
+    page::{Page, PageRequest},
+    store::{self, MyCourse, MyCoursesFilter},
+};
 use crate::{
     error::AppError,
     infrastructure::{DatabaseClient, DatabaseError},
@@ -55,6 +60,19 @@ pub trait CourseService: Send + Sync {
         course_id: Uuid,
         user_id: Uuid,
     ) -> Result<Option<CourseRecord>, CourseError>;
+
+    /// Lists the courses `user_id` is a member of, most recently joined first.
+    /// Drafts the user only takes are left out.
+    async fn my_courses(
+        &self,
+        user_id: Uuid,
+        filter: MyCoursesFilter,
+        page: PageRequest,
+    ) -> Result<Page<MyCourse>, CourseError>;
+
+    /// Reads the display name of a course owner, which is "Deleted user" for a
+    /// deleted account.
+    async fn owner_name(&self, owner_user_id: Uuid) -> Result<String, CourseError>;
 }
 
 /// [`CourseService`] backed by MySQL.
@@ -81,6 +99,25 @@ impl CourseService for DefaultCourseService {
             .await
             .map(|found| found.map(|(course, role)| CourseRecord { course, role }))
             .map_err(|error| unavailable("find_for", &error))
+    }
+
+    async fn my_courses(
+        &self,
+        user_id: Uuid,
+        filter: MyCoursesFilter,
+        page: PageRequest,
+    ) -> Result<Page<MyCourse>, CourseError> {
+        self.database
+            .run(move |db| Box::pin(store::my_courses(db, user_id, filter, page)))
+            .await
+            .map_err(|error| unavailable("my_courses", &error))
+    }
+
+    async fn owner_name(&self, owner_user_id: Uuid) -> Result<String, CourseError> {
+        self.database
+            .run(move |db| Box::pin(store::display_name(db, owner_user_id)))
+            .await
+            .map_err(|error| unavailable("owner_name", &error))
     }
 }
 
@@ -113,6 +150,8 @@ pub(crate) mod tests {
         pub courses: Mutex<HashMap<Uuid, course::Model>>,
         /// Roles by `(course, user)`.
         pub roles: Mutex<HashMap<(Uuid, Uuid), CourseRole>>,
+        /// Arguments of every `my_courses` call.
+        pub listed: Mutex<Vec<(Uuid, MyCoursesFilter, PageRequest)>>,
         /// When set, every call fails as unavailable.
         pub unavailable: bool,
     }
@@ -172,6 +211,45 @@ pub(crate) mod tests {
                 .get(&course_id)
                 .cloned()
                 .map(|course| CourseRecord { course, role }))
+        }
+
+        /// Returns every membership of the user on one page; the real filtering
+        /// and paging are covered by the MySQL store tests.
+        async fn my_courses(
+            &self,
+            user_id: Uuid,
+            filter: MyCoursesFilter,
+            page: PageRequest,
+        ) -> Result<Page<MyCourse>, CourseError> {
+            if self.unavailable {
+                return Err(CourseError::Unavailable);
+            }
+            self.listed.lock().unwrap().push((user_id, filter, page));
+            let courses = self.courses.lock().unwrap();
+            let items = self
+                .roles
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|((_, member), _)| *member == user_id)
+                .map(|((course, _), role)| {
+                    let course = courses[course].clone();
+                    MyCourse {
+                        id: course.id,
+                        title: course.title,
+                        code: course.code,
+                        term: course.term,
+                        status: course.status,
+                        role: *role,
+                        joined_at: course.created_at,
+                    }
+                })
+                .collect();
+            Ok(Page { items, next: None })
+        }
+
+        async fn owner_name(&self, _owner_user_id: Uuid) -> Result<String, CourseError> {
+            Ok("Owner".to_owned())
         }
     }
 }
