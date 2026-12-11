@@ -266,6 +266,7 @@ All keys are built with `Key::new(KeyNamespace, id)` as `app:v1:<namespace>:<id>
 | `EmailToken` | `app:v1:email_token:` | `EMAIL_VERIFICATION_TTL_SECONDS` / `PASSWORD_RESET_TTL_SECONDS` | One verification or reset token, keyed by its SHA-256 hash |
 | `EmailTokenUser` | `app:v1:email_token_user:` | same as the token | Pointer to a user's current token per purpose, so a new link replaces the old one |
 | `MailCooldown` | `app:v1:mail_cooldown:` | 60 seconds (links) / 15 minutes (notices) | Per-account, per-kind send cooldown |
+| `StepUp` | `app:v1:step_up:` | 5 minutes | Single-use proof of a recent reauthentication |
 | `OAuthTransaction` | `app:v1:oauth_transaction:` | 10 minutes | One pending provider sign-in (PKCE verifier, nonce, binding hash), keyed by the SHA-256 of its `state`; taken once by the callback |
 
 ### Redis operations
@@ -393,6 +394,17 @@ Routes live in `crates/api/src/features/auth/` and are mounted below `/api/auth`
 
 Provider codes, tokens, claims and the client secret are never logged; failures log a fixed reason label. Register the redirect URI exactly as configured, and add the frontend origin to the OAuth consent screen. CI and local tests use an in-process fake provider, never a real Google account.
 
+**Step-up reauthentication** (`features/auth/step_up.rs`, AUTH-12). Sensitive operations (account deletion, and changing sign-in methods) need proof that the caller authenticated again within the last five minutes; a valid access token alone is not enough. Proof is a single-use marker in Redis (`app:v1:step_up:<user>`, 5 minutes), granted by:
+
+- **`POST /api/auth/reauthenticate`** `{"password"}` with `Authorization: Bearer`. It consumes one `auth_account` token for the user and checks the account's current password with the same Argon2id work as login. `204` on success. A wrong password, an account without a password, or a closed account all give `401` `invalid_credentials`. `503` when Redis or MySQL is down.
+- **A fresh provider sign-in**, for accounts that sign in with Google or Microsoft: `POST /api/auth/oauth/{provider}/start` with `{"intent":"reauthenticate"}`, a bearer token and the CSRF header. The provider is asked to authenticate the user again and to report when it did. The callback grants the marker only if the returned identity is linked to the signed-in account (`wrong_account` otherwise) and the ID token has an `auth_time` within the last five minutes. Anything else gives `fresh_login_required`: the browser can edit the authorization URL, so only the signed claim proves a fresh sign-in, and a token without it is refused. On success it redirects with `result=reauthenticated` and opens no new session.
+
+  Both providers omit `auth_time` by default, so **enable it or accounts without a password cannot reauthenticate**:
+  - **Google:** in the Google Auth Platform console, under Settings → Advanced settings, enable "Session age claims". Google requires the app to be published and verified first. Google never forces a new sign-in, so a user whose Google session is older than five minutes must sign out of Google and confirm again.
+  - **Microsoft:** add `auth_time` to the ID token's optional claims (`optionalClaims.idToken`) in the app registration. `prompt=login` makes Microsoft ask for credentials again.
+
+The operation that needs the marker spends it, so one reauthentication authorizes one sensitive operation.
+
 **`GET /api/users/me`** (`features/users/`) returns the caller's own profile.
 
 - Requires `Authorization: Bearer <access token>`. The user id comes only from the verified token.
@@ -407,6 +419,15 @@ Provider codes, tokens, claims and the client secret are never logged; failures 
 - The update is a single conditional statement (`WHERE id = ? AND account_status IN ('UNVERIFIED','ACTIVE')`), so an account closed between the guard and the write is not edited.
 - `200` with the same body as `GET /api/users/me`, `Cache-Control: no-store`. `401` without a valid token or for a closed account, `422` for invalid values, `503` when MySQL is down.
 - Changing the primary email is deliberately not supported here. It will be a separate flow that verifies the new address before replacing the current one.
+
+**`DELETE /api/users/me`** (AUTH-12) deletes the caller's own account.
+
+- Requires `Authorization: Bearer`, the body `{"acknowledged": true}` (anything else is `422`; the acknowledgement records that the user saw the consequences and is not proof of identity), and a step-up marker from the last five minutes. Without the marker the answer is `403` `reauthentication_required`. There is no way to name another user.
+- In one MySQL transaction that locks the user row, the account becomes a tombstone: status `DELETED`, `deleted_at` and `deletion_requested_at` set, both email columns cleared (the address is free for a new signup at once), the display name replaced with "Deleted user", and the `local_credentials` and `external_identities` rows deleted. Owned courses and course memberships are kept and still reference the tombstone, so course history stays consistent. Nothing is hard-deleted.
+- Then every refresh session is revoked. The response is `204` and clears the refresh cookie.
+- Afterwards login cannot find the account (no email), refresh refuses it and revokes any session left, `/me` and every `ActiveAccount` route return `401`. An access token issued before deletion stays cryptographically valid until it expires (at most `JWT_ACCESS_TOKEN_TTL_SECONDS`), but every route that reads the account refuses it.
+- **Retries and outages.** If Redis or MySQL is unavailable before anything changes, the answer is `503` and the marker is untouched or the account unchanged. If the session revocation fails after the transaction committed, the request still returns `204`: refresh re-reads the account and revokes its sessions on first use. Repeating the request after a successful deletion (for example after a lost response) returns `204` without a new reauthentication and repeats the revocation.
+- `PENDING_DELETION` is reserved for a future grace-period workflow; self-service deletion is immediate.
 
 ### Authorization
 
@@ -530,9 +551,9 @@ A user with no `local_credentials` row is OAuth-only. `users` holds no secret ma
 **Deletion and retention (AUTH-12).**
 
 - `courses` (owner) and `course_memberships` reference `users` with `RESTRICT`, so a user with history is never hard-deleted.
-- Deletion runs in one transaction. It sets `DELETED` and `deleted_at`, clears both email columns (which frees the address for a new signup), replaces `display_name`, and deletes the user's `local_credentials` and `external_identities` rows.
+- Deletion (`DELETE /api/users/me`) runs in one transaction. It sets `DELETED`, `deleted_at` and `deletion_requested_at`, clears both email columns (which frees the address for a new signup), replaces `display_name` with "Deleted user", and deletes the user's `local_credentials` and `external_identities` rows.
 - Owned courses and course memberships are retained and still point to the tombstone.
-- An account with no history, such as a never-verified signup, may be hard-deleted. The `CASCADE` foreign keys then remove its credential and identity rows. These cascades are limited to auth-only tables that have no dependents.
+- Self-service deletion always keeps the tombstone row, even for an account with no history, so there is one code path and the id is never reused. The `CASCADE` foreign keys on the auth-only tables exist for an operator hard-deleting an account that has no history.
 
 **Roles.** No API path creates or elevates `ADMIN`. Administrators are provisioned out-of-band. Signup must build its insert from `NewStudentAccount` and reject unknown request fields.
 

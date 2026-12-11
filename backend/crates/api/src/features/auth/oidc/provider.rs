@@ -55,7 +55,21 @@ pub(crate) struct ProviderConfig {
 
 impl ProviderConfig {
     /// Builds the authorization URL the browser is sent to.
-    pub(crate) fn authorization_url(&self, state: &str, challenge: &str, nonce: &str) -> Url {
+    ///
+    /// A `fresh_login` asks the provider to authenticate the user again rather than
+    /// reuse its session, and to say when it last did. The browser can edit this URL,
+    /// so it is only a request: the callback decides by the signed `auth_time`.
+    ///
+    /// Microsoft honours `prompt=login`, and sends `auth_time` once it is configured
+    /// as an optional claim. Google has no `prompt=login`; it sends `auth_time` when
+    /// asked through `claims` and "Session age claims" is enabled for the app.
+    pub(crate) fn authorization_url(
+        &self,
+        state: &str,
+        challenge: &str,
+        nonce: &str,
+        fresh_login: bool,
+    ) -> Url {
         let mut url = self.settings.authorization_url.clone();
         url.query_pairs_mut()
             .append_pair("response_type", "code")
@@ -65,8 +79,17 @@ impl ProviderConfig {
             .append_pair("state", state)
             .append_pair("nonce", nonce)
             .append_pair("code_challenge", challenge)
-            .append_pair("code_challenge_method", "S256")
-            .append_pair("prompt", "select_account");
+            .append_pair("code_challenge_method", "S256");
+        let prompt = match self.provider {
+            Provider::Microsoft if fresh_login => "login",
+            Provider::Google | Provider::Microsoft => "select_account",
+        };
+        url.query_pairs_mut().append_pair("prompt", prompt);
+        if fresh_login && self.provider == Provider::Google {
+            url.query_pairs_mut()
+                .append_pair("max_age", "0")
+                .append_pair("claims", r#"{"id_token":{"auth_time":{"essential":true}}}"#);
+        }
         url
     }
 
@@ -174,7 +197,7 @@ mod tests {
 
     #[test]
     fn authorization_urls_carry_pkce_state_and_nonce() {
-        let url = google(GOOGLE_ISSUER).authorization_url("st", "ch", "no");
+        let url = google(GOOGLE_ISSUER).authorization_url("st", "ch", "no", false);
         let pairs: Vec<(String, String)> = url.query_pairs().into_owned().collect();
         for expected in [
             ("hd", "x"),
@@ -192,6 +215,19 @@ mod tests {
             );
         }
         assert!(!url.as_str().contains("secret"));
+        assert!(pairs.contains(&("prompt".to_owned(), "select_account".to_owned())));
+        let fresh = google(GOOGLE_ISSUER).authorization_url("st", "ch", "no", true);
+        let fresh: Vec<(String, String)> = fresh.query_pairs().into_owned().collect();
+        assert!(fresh.contains(&("prompt".to_owned(), "select_account".to_owned())));
+        assert!(fresh.contains(&("max_age".to_owned(), "0".to_owned())));
+        assert!(fresh.contains(&(
+            "claims".to_owned(),
+            r#"{"id_token":{"auth_time":{"essential":true}}}"#.to_owned()
+        )));
+        let microsoft = config(Provider::Microsoft, "https://login.microsoftonline.com")
+            .authorization_url("st", "ch", "no", true);
+        let microsoft: Vec<(String, String)> = microsoft.query_pairs().into_owned().collect();
+        assert!(microsoft.contains(&("prompt".to_owned(), "login".to_owned())));
     }
 
     #[test]

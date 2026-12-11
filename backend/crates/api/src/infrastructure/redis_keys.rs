@@ -54,6 +54,9 @@ pub enum KeyNamespace {
     /// One pending OpenID Connect sign-in, keyed by the hash of its `state`.
     /// Default TTL: 10 minutes.
     OAuthTransaction,
+    /// Proof of a recent reauthentication, required by sensitive operations.
+    /// Single use. Default TTL: 5 minutes.
+    StepUp,
 }
 
 impl KeyNamespace {
@@ -74,6 +77,7 @@ impl KeyNamespace {
             Self::EmailTokenUser => "email_token_user",
             Self::MailCooldown => "mail_cooldown",
             Self::OAuthTransaction => "oauth_transaction",
+            Self::StepUp => "step_up",
         }
     }
 
@@ -91,6 +95,7 @@ impl KeyNamespace {
             Self::EmailToken | Self::EmailTokenUser => Duration::from_secs(24 * 60 * 60),
             Self::MailCooldown => Duration::from_secs(15 * 60),
             Self::OAuthTransaction => Duration::from_secs(10 * 60),
+            Self::StepUp => Duration::from_secs(5 * 60),
         }
     }
 }
@@ -186,6 +191,7 @@ mod tests {
             KeyNamespace::EmailTokenUser,
             KeyNamespace::MailCooldown,
             KeyNamespace::OAuthTransaction,
+            KeyNamespace::StepUp,
         ] {
             assert!(namespace.default_ttl() > Duration::ZERO);
             assert!(namespace.default_ttl() <= MAX_TTL);

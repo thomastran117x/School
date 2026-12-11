@@ -22,7 +22,7 @@ use crate::{
     features::{
         auth::{
             access_token::AccessTokenService, oidc::OidcService, recovery::RecoveryService,
-            refresh_store::RefreshSessionStore, service::AuthService,
+            refresh_store::RefreshSessionStore, service::AuthService, step_up::StepUpService,
         },
         courses::cache::CourseCache,
         health::HealthService,
@@ -60,6 +60,8 @@ pub struct AppState {
     pub(crate) recovery: Arc<dyn RecoveryService>,
     /// OpenID Connect sign-in use cases.
     pub(crate) oidc: Arc<dyn OidcService>,
+    /// Password reauthentication for sensitive operations.
+    pub(crate) step_up: Arc<dyn StepUpService>,
     /// User use cases (current profile).
     pub(crate) users: Arc<dyn UserService>,
     /// Fail-open Redis cache for course catalogue reads.
@@ -95,6 +97,8 @@ pub(crate) struct AppStateParts {
     pub(crate) recovery: Arc<dyn RecoveryService>,
     /// OpenID Connect service implementation.
     pub(crate) oidc: Arc<dyn OidcService>,
+    /// Step-up service implementation.
+    pub(crate) step_up: Arc<dyn StepUpService>,
     /// User service implementation.
     pub(crate) users: Arc<dyn UserService>,
     /// Course catalogue cache.
@@ -119,6 +123,7 @@ impl AppState {
             auth: parts.auth,
             recovery: parts.recovery,
             oidc: parts.oidc,
+            step_up: parts.step_up,
             users: parts.users,
             course_cache: parts.course_cache,
             metrics: parts.metrics,
@@ -183,6 +188,7 @@ pub(crate) mod test_support {
                 recovery::DefaultRecoveryService,
                 refresh_store::RedisRefreshSessionStore,
                 service::DefaultAuthService,
+                step_up::{DefaultStepUpService, RedisStepUpStore},
             },
             courses::cache::CourseCache,
             health::{DependencyState, DependencyStatuses, HealthService, ReadinessReport},
@@ -260,14 +266,25 @@ pub(crate) mod test_support {
             PasswordHashing::new(),
             refresh_sessions.clone(),
         ));
+        let step_ups = Arc::new(RedisStepUpStore::new(redis.clone()));
         let oidc = Arc::new(DefaultOidcService::new(
             &settings.oauth,
             OidcHttp::new(true),
             Arc::new(RedisTransactionStore::new(redis.clone())),
             identities.clone(),
             refresh_sessions.clone(),
+            step_ups.clone(),
         ));
-        let users = Arc::new(DefaultUserService::new(identities));
+        let step_up = Arc::new(DefaultStepUpService::new(
+            identities.clone(),
+            PasswordHashing::new(),
+            step_ups.clone(),
+        ));
+        let users = Arc::new(DefaultUserService::new(
+            identities,
+            step_ups,
+            refresh_sessions.clone(),
+        ));
         let metrics = Metrics::new().expect("fixed metric buckets are valid");
         // Effectively unlimited so unrelated router tests are never throttled.
         let rate_limiter = RateLimiter::new(
@@ -289,6 +306,7 @@ pub(crate) mod test_support {
             auth,
             recovery,
             oidc,
+            step_up,
             users,
             course_cache,
             metrics,

@@ -50,6 +50,10 @@ pub enum AppError {
     /// The caller is authenticated but not permitted to perform the action.
     #[error("forbidden")]
     Forbidden,
+    /// A sensitive operation needs a recent reauthentication, which is missing or
+    /// was already used.
+    #[error("reauthentication required")]
+    ReauthenticationRequired,
     /// The requested resource does not exist.
     #[error("resource not found")]
     NotFound,
@@ -134,7 +138,7 @@ impl AppError {
             Self::Validation(_) | Self::InvalidToken => StatusCode::BAD_REQUEST,
             Self::UnprocessableEntity(_) => StatusCode::UNPROCESSABLE_ENTITY,
             Self::Unauthorized | Self::InvalidCredentials => StatusCode::UNAUTHORIZED,
-            Self::Forbidden => StatusCode::FORBIDDEN,
+            Self::Forbidden | Self::ReauthenticationRequired => StatusCode::FORBIDDEN,
             Self::NotFound => StatusCode::NOT_FOUND,
             Self::MethodNotAllowed => StatusCode::METHOD_NOT_ALLOWED,
             Self::Conflict(_) => StatusCode::CONFLICT,
@@ -156,6 +160,7 @@ impl AppError {
             Self::Unauthorized => "unauthorized",
             Self::InvalidCredentials => "invalid_credentials",
             Self::Forbidden => "forbidden",
+            Self::ReauthenticationRequired => "reauthentication_required",
             Self::NotFound => "not_found",
             Self::MethodNotAllowed => "method_not_allowed",
             Self::Conflict(_) => "conflict",
@@ -176,6 +181,7 @@ impl AppError {
             Self::Unauthorized => "authentication required",
             Self::InvalidCredentials => "invalid email or password",
             Self::Forbidden => "forbidden",
+            Self::ReauthenticationRequired => "confirm your identity again to continue",
             Self::NotFound => "resource not found",
             Self::MethodNotAllowed => "method not allowed",
             Self::PayloadTooLarge => "request body is too large",

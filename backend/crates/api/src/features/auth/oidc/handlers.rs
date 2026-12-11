@@ -18,7 +18,7 @@ use super::{
 use crate::{
     error::AppError,
     extract::ValidatedJson,
-    features::auth::{cookie, csrf::CsrfProtected},
+    features::auth::{access_token::principal_from_headers, cookie, csrf::CsrfProtected},
     middleware::rate_limit::{RateLimiter, limit_by_ip},
     state::AppState,
 };
@@ -40,7 +40,8 @@ pub(crate) fn router(limiter: &RateLimiter) -> Router<AppState> {
 #[derive(Deserialize, validator::Validate)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct StartRequest {
-    /// What the sign-in is for. Only `signin` is accepted here.
+    /// What the sign-in is for: `signin`, or `reauthenticate` (bearer token
+    /// required).
     pub intent: Intent,
 }
 
@@ -59,19 +60,26 @@ struct StartResponse {
 async fn start(
     State(state): State<AppState>,
     Path(slug): Path<String>,
+    headers: HeaderMap,
     _csrf: CsrfProtected,
     ValidatedJson(request): ValidatedJson<StartRequest>,
 ) -> Result<Response, AppError> {
     let provider = Provider::from_slug(&slug).ok_or(AppError::NotFound)?;
-    let started =
-        state
-            .oidc
-            .start(provider, request.intent)
-            .await
-            .map_err(|error| match error {
-                StartError::NotConfigured => AppError::NotFound,
-                StartError::Unavailable => AppError::DependencyUnavailable,
-            })?;
+    // Intents that act on an account take the user only from a bearer token.
+    let user_id = if request.intent.requires_session() {
+        Some(principal_from_headers(&headers, &state.access_tokens)?.user_id())
+    } else {
+        None
+    };
+    let started = state
+        .oidc
+        .start(provider, request.intent, user_id)
+        .await
+        .map_err(|error| match error {
+            StartError::NotConfigured => AppError::NotFound,
+            StartError::SessionRequired => AppError::Unauthorized,
+            StartError::Unavailable => AppError::DependencyUnavailable,
+        })?;
     let mut response = Json(StartResponse {
         authorization_url: started.authorization_url.into(),
     })

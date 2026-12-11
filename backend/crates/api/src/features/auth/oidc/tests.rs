@@ -41,6 +41,7 @@ use crate::{
     features::auth::{
         identity::{AccountStatus, IdentityProvider, Role},
         service::tests::{FakeIdentityStore, FakeSessions},
+        step_up::tests::FakeStepUps,
     },
     state::test_support,
 };
@@ -237,6 +238,7 @@ struct Harness {
     identities: Arc<FakeIdentityStore>,
     sessions: Arc<FakeSessions>,
     transactions: Arc<FakeTransactions>,
+    step_ups: Arc<FakeStepUps>,
 }
 
 async fn harness_with(identities: FakeIdentityStore, sessions: FakeSessions) -> Harness {
@@ -252,6 +254,7 @@ async fn harness_for(
     let identities = Arc::new(identities);
     let sessions = Arc::new(sessions);
     let transactions = Arc::new(FakeTransactions::default());
+    let step_ups = Arc::new(FakeStepUps::default());
     let settings = match provider {
         Provider::Google => OAuthSettings {
             google: Some(idp.settings()),
@@ -269,6 +272,7 @@ async fn harness_for(
         transactions.clone(),
         identities.clone(),
         sessions.clone(),
+        step_ups.clone(),
     ));
     Harness {
         provider,
@@ -277,6 +281,7 @@ async fn harness_for(
         identities,
         sessions,
         transactions,
+        step_ups,
     }
 }
 
@@ -290,7 +295,7 @@ impl Harness {
     async fn sign_in(&self, overrides: Value) -> CallbackOutcome {
         let started = self
             .service
-            .start(self.provider, Intent::SignIn)
+            .start(self.provider, Intent::SignIn, None)
             .await
             .unwrap();
         let (code, state) = self.idp.authorize(&started.authorization_url, overrides);
@@ -432,7 +437,7 @@ async fn callbacks_must_be_bound_fresh_and_unused() {
     let h = harness().await;
     let started = h
         .service
-        .start(Provider::Google, Intent::SignIn)
+        .start(Provider::Google, Intent::SignIn, None)
         .await
         .unwrap();
     let (code, state) = h.idp.authorize(&started.authorization_url, json!({}));
@@ -483,7 +488,7 @@ async fn a_wrong_pkce_verifier_is_refused_by_the_provider() {
     let h = harness().await;
     let started = h
         .service
-        .start(Provider::Google, Intent::SignIn)
+        .start(Provider::Google, Intent::SignIn, None)
         .await
         .unwrap();
     let (code, state) = h.idp.authorize(&started.authorization_url, json!({}));
@@ -515,7 +520,7 @@ async fn denied_consent_is_reported_without_a_token_request() {
     let h = harness().await;
     let started = h
         .service
-        .start(Provider::Google, Intent::SignIn)
+        .start(Provider::Google, Intent::SignIn, None)
         .await
         .unwrap();
     let state: String = started
@@ -731,7 +736,7 @@ mod microsoft {
         ] {
             let started = h
                 .service
-                .start(Provider::Microsoft, Intent::SignIn)
+                .start(Provider::Microsoft, Intent::SignIn, None)
                 .await
                 .unwrap();
             let state = started
@@ -764,7 +769,7 @@ mod microsoft {
         let h = harness_with(FakeIdentityStore::default()).await;
         let started = h
             .service
-            .start(Provider::Microsoft, Intent::SignIn)
+            .start(Provider::Microsoft, Intent::SignIn, None)
             .await
             .unwrap();
         let (code, state) = h.idp.authorize(
@@ -791,6 +796,116 @@ mod microsoft {
             )
             .await;
         assert!(matches!(outcome, CallbackOutcome::Failed), "{outcome:?}");
+    }
+}
+
+/// The `reauthenticate` intent (step-up for sensitive operations).
+mod reauthentication {
+    use super::*;
+
+    /// A harness whose Google identity `google-subject-1` belongs to a live
+    /// account; returns the account id.
+    async fn linked() -> (Harness, uuid::Uuid) {
+        let identities = FakeIdentityStore::default();
+        let user = identities.insert(
+            "ada@example.com",
+            AccountStatus::Active,
+            Role::Student,
+            None,
+        );
+        identities.link(IdentityProvider::Google, "google-subject-1", user);
+        (
+            harness_with(identities, FakeSessions::default()).await,
+            user,
+        )
+    }
+
+    async fn reauthenticate(h: &Harness, user: uuid::Uuid, overrides: Value) -> CallbackOutcome {
+        let started = h
+            .service
+            .start(Provider::Google, Intent::Reauthenticate, Some(user))
+            .await
+            .unwrap();
+        let query: HashMap<String, String> = started
+            .authorization_url
+            .query_pairs()
+            .into_owned()
+            .collect();
+        assert_eq!(query["max_age"], "0", "the provider should ask again");
+        assert!(query["claims"].contains("auth_time"));
+        let (code, state) = h.idp.authorize(&started.authorization_url, overrides);
+        h.service
+            .callback(
+                Provider::Google,
+                CallbackParams {
+                    code: Some(code),
+                    state: Some(state),
+                    ..CallbackParams::default()
+                },
+                Some(started.binding),
+            )
+            .await
+    }
+
+    #[tokio::test]
+    async fn a_fresh_sign_in_with_a_linked_identity_grants_one_step_up() {
+        let (h, user) = linked().await;
+        let outcome = reauthenticate(&h, user, json!({"auth_time": unix_now()})).await;
+        assert!(
+            matches!(outcome, CallbackOutcome::Reauthenticated),
+            "{outcome:?}"
+        );
+        assert!(h.step_ups.granted.lock().unwrap().contains(&user));
+        assert!(
+            h.sessions.issued.lock().unwrap().is_empty(),
+            "reauthentication opens no session"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_reused_or_unproven_provider_session_grants_nothing() {
+        let (h, user) = linked().await;
+        // The browser can strip `prompt`, `max_age` and `claims` from the URL: the
+        // provider then reuses its session and omits or backdates `auth_time`.
+        for auth_time in [Value::Null, json!(unix_now() - 3600), json!(-1)] {
+            let overrides = if auth_time.is_null() {
+                json!({})
+            } else {
+                json!({"auth_time": auth_time})
+            };
+            let outcome = reauthenticate(&h, user, overrides).await;
+            assert_eq!(outcome.code(), "fresh_login_required", "{auth_time}");
+        }
+        assert!(h.step_ups.granted.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn another_identity_grants_nothing() {
+        let (h, user) = linked().await;
+        let outcome = reauthenticate(&h, user, json!({"sub": "someone-else"})).await;
+        assert!(
+            matches!(outcome, CallbackOutcome::WrongAccount),
+            "{outcome:?}"
+        );
+
+        // The identity belongs to a different signed-in user.
+        let outcome = reauthenticate(&h, uuid::Uuid::now_v7(), json!({})).await;
+        assert!(
+            matches!(outcome, CallbackOutcome::WrongAccount),
+            "{outcome:?}"
+        );
+        assert!(h.step_ups.granted.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn reauthentication_needs_a_signed_in_user() {
+        let (h, _) = linked().await;
+        assert!(matches!(
+            h.service
+                .start(Provider::Google, Intent::Reauthenticate, None)
+                .await,
+            Err(super::super::service::StartError::SessionRequired)
+        ));
     }
 }
 
@@ -859,12 +974,27 @@ mod routes {
             Arc::new(FakeTransactions::default()),
             Arc::new(FakeIdentityStore::default()),
             Arc::new(FakeSessions::default()),
+            Arc::new(FakeStepUps::default()),
         ));
         let disabled = app::router(state)
             .oneshot(start_request("google", true))
             .await
             .unwrap();
         assert_eq!(disabled.status(), StatusCode::NOT_FOUND);
+
+        let reauth_without_token = app
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/api/auth/oauth/google/start")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .header("x-csrf-protection", "1")
+                    .body(Body::from(json!({"intent": "reauthenticate"}).to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(reauth_without_token.status(), StatusCode::UNAUTHORIZED);
     }
 
     #[tokio::test]

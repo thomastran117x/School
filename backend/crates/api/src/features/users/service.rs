@@ -12,7 +12,13 @@ use thiserror::Error;
 
 use crate::{
     error::AppError,
-    features::auth::identity::{IdentityStore, IdentityStoreError, UserAccount},
+    features::auth::{
+        identity::{
+            AccountStatus, DeletionOutcome, IdentityStore, IdentityStoreError, UserAccount,
+        },
+        refresh_store::RefreshSessionStore,
+        step_up::StepUpStore,
+    },
 };
 
 /// Failures of a user use case.
@@ -25,6 +31,9 @@ pub enum UserError {
     /// The identity store is unavailable; retry later.
     #[error("user store is unavailable")]
     Unavailable,
+    /// The operation needs a recent reauthentication, which is missing or spent.
+    #[error("reauthentication required")]
+    ReauthenticationRequired,
 }
 
 impl From<IdentityStoreError> for UserError {
@@ -41,6 +50,7 @@ impl From<UserError> for AppError {
             // A valid token for a missing or closed account must not read it.
             UserError::NotFound => Self::Unauthorized,
             UserError::Unavailable => Self::DependencyUnavailable,
+            UserError::ReauthenticationRequired => Self::ReauthenticationRequired,
         }
     }
 }
@@ -65,6 +75,13 @@ pub trait UserService: Send + Sync {
         user_id: Uuid,
         update: ProfileUpdate,
     ) -> Result<UserAccount, UserError>;
+
+    /// Deletes the signed-in user's own account after a recent reauthentication.
+    ///
+    /// Spends the step-up marker, turns the account into an anonymized tombstone
+    /// and ends every session. Repeating the call after a successful deletion
+    /// succeeds without needing another reauthentication.
+    async fn delete_account(&self, user_id: Uuid) -> Result<(), UserError>;
 }
 
 /// The editable profile fields. `None` leaves a field unchanged.
@@ -74,15 +91,70 @@ pub struct ProfileUpdate {
     pub display_name: Option<String>,
 }
 
-/// [`UserService`] over the identity store.
+/// [`UserService`] over the identity store, step-up markers and refresh sessions.
 pub struct DefaultUserService {
     identities: Arc<dyn IdentityStore>,
+    step_ups: Arc<dyn StepUpStore>,
+    sessions: Arc<dyn RefreshSessionStore>,
 }
 
 impl DefaultUserService {
-    /// Creates the service from its collaborator.
-    pub fn new(identities: Arc<dyn IdentityStore>) -> Self {
-        Self { identities }
+    /// Creates the service from its collaborators.
+    pub(crate) fn new(
+        identities: Arc<dyn IdentityStore>,
+        step_ups: Arc<dyn StepUpStore>,
+        sessions: Arc<dyn RefreshSessionStore>,
+    ) -> Self {
+        Self {
+            identities,
+            step_ups,
+            sessions,
+        }
+    }
+
+    /// Ends every session of `user_id`. A failure is logged and tolerated: the
+    /// account is already deleted in MySQL, and refresh re-reads the account,
+    /// refuses it and revokes its sessions then.
+    async fn end_sessions(&self, user_id: Uuid) {
+        if self
+            .sessions
+            .revoke_all(&user_id.to_string())
+            .await
+            .is_err()
+        {
+            tracing::warn!(%user_id, "could not revoke the sessions of a deleted account; refresh will refuse them");
+        }
+    }
+}
+
+impl DefaultUserService {
+    /// See [`UserService::delete_account`].
+    async fn delete_own_account(&self, user_id: Uuid) -> Result<(), UserError> {
+        let account = self
+            .identities
+            .find_user(user_id)
+            .await?
+            .ok_or(UserError::NotFound)?;
+        if account.status == AccountStatus::Deleted {
+            // A retry after a lost response: finish the cleanup and succeed.
+            self.end_sessions(user_id).await;
+            return Ok(());
+        }
+        let recently_reauthenticated = self
+            .step_ups
+            .consume(user_id)
+            .await
+            .map_err(|_| UserError::Unavailable)?;
+        if !recently_reauthenticated {
+            return Err(UserError::ReauthenticationRequired);
+        }
+        match self.identities.delete_account(user_id).await? {
+            DeletionOutcome::Deleted => tracing::info!(%user_id, "account deleted"),
+            DeletionOutcome::AlreadyDeleted => {}
+            DeletionOutcome::NotFound => return Err(UserError::NotFound),
+        }
+        self.end_sessions(user_id).await;
+        Ok(())
     }
 }
 
@@ -112,6 +184,10 @@ impl UserService for DefaultUserService {
         tracing::info!(%user_id, "profile updated");
         Ok(account)
     }
+
+    async fn delete_account(&self, user_id: Uuid) -> Result<(), UserError> {
+        self.delete_own_account(user_id).await
+    }
 }
 
 #[cfg(test)]
@@ -119,12 +195,133 @@ mod tests {
     use super::*;
     use crate::features::auth::{
         identity::{AccountStatus, Role},
-        service::tests::FakeIdentityStore,
+        service::tests::{FakeIdentityStore, FakeSessions},
+        step_up::{StepUpStore, tests::FakeStepUps},
     };
 
     fn service(identities: FakeIdentityStore) -> (Arc<FakeIdentityStore>, DefaultUserService) {
         let identities = Arc::new(identities);
-        (identities.clone(), DefaultUserService::new(identities))
+        (
+            identities.clone(),
+            DefaultUserService::new(
+                identities,
+                Arc::new(FakeStepUps::default()),
+                Arc::new(FakeSessions::default()),
+            ),
+        )
+    }
+
+    struct Deletion {
+        identities: Arc<FakeIdentityStore>,
+        step_ups: Arc<FakeStepUps>,
+        sessions: Arc<FakeSessions>,
+        service: DefaultUserService,
+    }
+
+    fn deletion(step_ups: FakeStepUps, sessions: FakeSessions) -> Deletion {
+        let identities = Arc::new(FakeIdentityStore::default());
+        let step_ups = Arc::new(step_ups);
+        let sessions = Arc::new(sessions);
+        Deletion {
+            service: DefaultUserService::new(
+                identities.clone(),
+                step_ups.clone(),
+                sessions.clone(),
+            ),
+            identities,
+            step_ups,
+            sessions,
+        }
+    }
+
+    #[tokio::test]
+    async fn deletion_needs_a_fresh_reauthentication_and_tombstones_the_account() {
+        let d = deletion(FakeStepUps::default(), FakeSessions::default());
+        let id = d.identities.insert(
+            "ada@example.com",
+            AccountStatus::Active,
+            Role::Student,
+            None,
+        );
+
+        assert_eq!(
+            d.service.delete_account(id).await,
+            Err(UserError::ReauthenticationRequired)
+        );
+        assert_eq!(
+            d.service.current_user(id).await.unwrap().status,
+            AccountStatus::Active
+        );
+
+        d.step_ups.grant(id).await.unwrap();
+        assert_eq!(d.service.delete_account(id).await, Ok(()));
+        let tombstone = d.identities.find_user(id).await.unwrap().unwrap();
+        assert_eq!(tombstone.status, AccountStatus::Deleted);
+        assert_eq!(tombstone.email, None);
+        assert_eq!(tombstone.display_name, "Deleted user");
+        assert_eq!(d.service.current_user(id).await, Err(UserError::NotFound));
+        assert_eq!(*d.sessions.revoked_users.lock().unwrap(), [id.to_string()]);
+        assert!(
+            d.step_ups.granted.lock().unwrap().is_empty(),
+            "the proof is spent"
+        );
+
+        // A retry (the first response was lost) succeeds without a new proof.
+        assert_eq!(d.service.delete_account(id).await, Ok(()));
+    }
+
+    #[tokio::test]
+    async fn deletion_fails_closed_before_any_change_when_redis_is_down() {
+        let d = deletion(
+            FakeStepUps {
+                unavailable: true,
+                ..FakeStepUps::default()
+            },
+            FakeSessions::default(),
+        );
+        let id = d.identities.insert(
+            "ada@example.com",
+            AccountStatus::Active,
+            Role::Student,
+            None,
+        );
+        assert_eq!(
+            d.service.delete_account(id).await,
+            Err(UserError::Unavailable)
+        );
+        assert_eq!(
+            d.service.current_user(id).await.unwrap().status,
+            AccountStatus::Active
+        );
+    }
+
+    #[tokio::test]
+    async fn a_session_store_outage_after_the_change_still_deletes() {
+        let d = deletion(
+            FakeStepUps::default(),
+            FakeSessions {
+                unavailable: true,
+                ..FakeSessions::default()
+            },
+        );
+        let id = d.identities.insert(
+            "ada@example.com",
+            AccountStatus::Active,
+            Role::Student,
+            None,
+        );
+        d.step_ups.grant(id).await.unwrap();
+        assert_eq!(d.service.delete_account(id).await, Ok(()));
+        assert_eq!(d.service.current_user(id).await, Err(UserError::NotFound));
+    }
+
+    #[tokio::test]
+    async fn unknown_accounts_cannot_be_deleted() {
+        let d = deletion(FakeStepUps::default(), FakeSessions::default());
+        assert_eq!(
+            d.service.delete_account(Uuid::now_v7()).await,
+            Err(UserError::NotFound)
+        );
     }
 
     #[tokio::test]

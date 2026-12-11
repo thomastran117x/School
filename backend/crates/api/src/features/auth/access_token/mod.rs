@@ -19,5 +19,6 @@ pub(crate) mod service;
 #[cfg(test)]
 pub(crate) mod test_keys;
 
+pub(crate) use extractor::principal_from_headers;
 pub(crate) use models::{AccessTokenError, AuthenticatedPrincipal, IssueError, IssuedAccessToken};
 pub(crate) use service::AccessTokenService;

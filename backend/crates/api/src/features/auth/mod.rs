@@ -10,6 +10,9 @@
 //! - `POST /verify-email`, `/resend-verification`, `/forgot-password` and
 //!   `/reset-password` verify addresses and recover passwords through one-time
 //!   email links (AUTH-13).
+//! - `POST /reauthenticate` checks the password of the signed-in user and
+//!   unlocks one sensitive operation for five minutes (AUTH-12); see
+//!   [`step_up`](crate::features::auth::step_up).
 //! - `POST /oauth/{provider}/start` and `GET /oauth/{provider}/callback` sign in
 //!   with an OpenID Connect provider (AUTH-08); see
 //!   [`oidc`](crate::features::auth::oidc).
@@ -32,7 +35,7 @@
 // Some accessors and error labels are only exercised by tests.
 #[allow(dead_code, unused_imports)]
 pub(crate) mod access_token;
-mod cookie;
+pub(crate) mod cookie;
 mod csrf;
 pub(crate) mod email_token;
 // Role guards have no production caller until course and admin routes land
@@ -47,6 +50,7 @@ pub(crate) mod password;
 pub(crate) mod recovery;
 pub(crate) mod refresh_store;
 pub(crate) mod service;
+pub(crate) mod step_up;
 pub(crate) mod token;
 
 use axum::{Router, middleware::from_fn_with_state, routing::post};
@@ -68,6 +72,7 @@ pub(crate) fn router(limiter: &RateLimiter) -> Router<AppState> {
         .route("/resend-verification", post(handlers::resend_verification))
         .route("/forgot-password", post(handlers::forgot_password))
         .route("/reset-password", post(handlers::reset_password))
+        .route("/reauthenticate", post(handlers::reauthenticate))
         .route_layer(from_fn_with_state(
             limiter.ip_limit(limiter.policies().auth_ip),
             limit_by_ip,
