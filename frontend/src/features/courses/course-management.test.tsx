@@ -14,11 +14,13 @@ import { EditCourse, updateRequest } from "./edit-course";
 
 const router = { replace: vi.fn(), push: vi.fn(), prefetch: vi.fn() };
 let pathname = `/courses/${COURSE_ID}`;
+let searchParams = new URLSearchParams();
 
 vi.mock("next/navigation", () => ({
   useRouter: () => router,
   useParams: () => ({ courseId: COURSE_ID }),
   usePathname: () => pathname,
+  useSearchParams: () => searchParams,
 }));
 
 const BASE = `/api/courses/${COURSE_ID}`;
@@ -38,6 +40,7 @@ function setup(page: ReactNode, handlers: Record<string, Handler>) {
 
 beforeEach(() => {
   pathname = `/courses/${COURSE_ID}`;
+  searchParams = new URLSearchParams();
   router.replace.mockReset();
 });
 

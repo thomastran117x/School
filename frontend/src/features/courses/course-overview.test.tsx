@@ -13,11 +13,13 @@ import { CourseWorkspace } from "./course-workspace";
 const router = { replace: vi.fn(), push: vi.fn(), prefetch: vi.fn() };
 let params: { courseId: string } = { courseId: COURSE_ID };
 let pathname = `/courses/${COURSE_ID}`;
+let searchParams = new URLSearchParams();
 
 vi.mock("next/navigation", () => ({
   useRouter: () => router,
   useParams: () => params,
   usePathname: () => pathname,
+  useSearchParams: () => searchParams,
 }));
 
 function setup(handler: Handler) {
@@ -38,6 +40,7 @@ function setup(handler: Handler) {
 beforeEach(() => {
   params = { courseId: COURSE_ID };
   pathname = `/courses/${COURSE_ID}`;
+  searchParams = new URLSearchParams();
   router.replace.mockReset();
   document.title = "";
 });
@@ -65,10 +68,18 @@ describe("course overview", () => {
     for (const label of ["Modules", "Assignments", "Announcements", "People"]) {
       expect(within(sections).getByText(label)).toBeInTheDocument();
     }
-    expect(within(sections).queryAllByRole("link")).toHaveLength(0);
+    // Only built sections are links.
+    expect(within(sections).getAllByRole("link").map((link) => link.textContent)).toEqual([
+      "People",
+    ]);
+    expect(within(sections).getAllByText("Not available yet.")).toHaveLength(3);
 
     const tabs = screen.getByRole("navigation", { name: "Course sections" });
     expect(within(tabs).getByRole("link", { name: "Overview" })).toHaveAttribute("aria-current", "page");
+    expect(within(tabs).getByRole("link", { name: "People" })).toHaveAttribute(
+      "href",
+      `/courses/${COURSE_ID}/people`,
+    );
     expect(screen.getByRole("navigation", { name: "Breadcrumb" })).toHaveTextContent("My Courses");
     await waitFor(() => expect(document.title).toBe("Algebra · School"));
     const [, init] = api.callsTo(`/api/courses/${COURSE_ID}`)[0];

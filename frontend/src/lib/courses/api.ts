@@ -171,3 +171,112 @@ export function archiveCourse(accessToken: string, courseId: string): Promise<Co
     accessToken,
   });
 }
+
+/** The result of redeeming a join code. */
+export interface JoinResult {
+  course_id: string;
+  /** `STUDENT` for a new member; an existing member keeps their role. */
+  role: CourseRole;
+  /** `true` when the caller was already a member (`200`), `false` when they just joined (`201`). */
+  already_member: boolean;
+}
+
+/**
+ * `POST /api/courses/join`. Every unusable code (unknown, malformed, replaced,
+ * turned off, expired, or for a course not accepting members) is the same
+ * `404 invalid_join_code`. Throttled per user: `429 rate_limited`.
+ */
+export function joinCourse(accessToken: string, code: string): Promise<JoinResult> {
+  return apiRequest<JoinResult>("/api/courses/join", { method: "POST", accessToken, body: { code } });
+}
+
+/**
+ * `POST /api/courses/{id}/leave`. `409 owner_must_remain` for the course
+ * owner and `409 course_archived` for an archived course.
+ */
+export async function leaveCourse(accessToken: string, courseId: string): Promise<void> {
+  await apiRequest<void>(`/api/courses/${encodeURIComponent(courseId)}/leave`, {
+    method: "POST",
+    accessToken,
+  });
+}
+
+/** A course member in the roster. */
+export interface Member {
+  user_id: string;
+  display_name: string;
+  role: CourseRole;
+  joined_at: string;
+  /** Present only for course managers. */
+  email?: string;
+}
+
+/** Filters for {@link listMembers}. */
+export interface MembersQuery {
+  role?: CourseRole;
+  cursor?: string | null;
+  limit?: number;
+}
+
+/** `GET /api/courses/{id}/members`: instructors first, then by join time. */
+export function listMembers(
+  accessToken: string,
+  courseId: string,
+  { role, cursor, limit }: MembersQuery = {},
+): Promise<Page<Member>> {
+  return apiRequest<Page<Member>>(
+    `/api/courses/${encodeURIComponent(courseId)}/members${query({ role, cursor, limit })}`,
+    { accessToken },
+  );
+}
+
+/** Whether a join code can be used right now. */
+export type JoinCodeState = "active" | "expired" | "unusable";
+
+/** A course's join code, shown only to course managers. */
+export interface JoinCode {
+  /** `XXXX-XXXX-XXXX`; `null` when the state is `unusable`. */
+  code: string | null;
+  state: JoinCodeState;
+  /** `null` when it never expires. */
+  expires_at: string | null;
+  created_at: string;
+}
+
+/** `GET /api/courses/{id}/join-code`: `null` when joining is turned off. */
+export async function getJoinCode(accessToken: string, courseId: string): Promise<JoinCode | null> {
+  const envelope = await apiRequest<{ join_code: JoinCode | null }>(
+    `/api/courses/${encodeURIComponent(courseId)}/join-code`,
+    { accessToken },
+  );
+  return envelope.join_code;
+}
+
+/**
+ * `POST /api/courses/{id}/join-code`: creates a code, replacing any current
+ * one at once. `expiresAt` omitted means 30 days; `null` means it never
+ * expires. `409 course_not_published` for a draft, `409 course_archived`.
+ */
+export async function createJoinCode(
+  accessToken: string,
+  courseId: string,
+  expiresAt?: string | null,
+): Promise<JoinCode> {
+  const envelope = await apiRequest<{ join_code: JoinCode }>(
+    `/api/courses/${encodeURIComponent(courseId)}/join-code`,
+    {
+      method: "POST",
+      accessToken,
+      body: expiresAt === undefined ? {} : { expires_at: expiresAt },
+    },
+  );
+  return envelope.join_code;
+}
+
+/** `DELETE /api/courses/{id}/join-code`: turns joining off; members stay. */
+export async function deleteJoinCode(accessToken: string, courseId: string): Promise<void> {
+  await apiRequest<void>(`/api/courses/${encodeURIComponent(courseId)}/join-code`, {
+    method: "DELETE",
+    accessToken,
+  });
+}

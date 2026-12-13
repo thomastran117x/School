@@ -65,7 +65,10 @@ export interface CourseSection {
 }
 
 /** Built sections, in navigation order. */
-export const COURSE_SECTIONS: CourseSection[] = [{ segment: "", label: "Overview" }];
+export const COURSE_SECTIONS: CourseSection[] = [
+  { segment: "", label: "Overview" },
+  { segment: "people", label: "People" },
+];
 
 /** The text badge for a course status. */
 export function statusBadge(status: CourseStatus): { label: string; tone: "warning" | "success" | "muted" } {

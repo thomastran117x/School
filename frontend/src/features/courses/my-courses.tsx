@@ -126,7 +126,14 @@ export function MyCourses() {
             role="STUDENT"
             initial={load.enrolled}
             empty={
-              <EmptyState title="You haven't joined any courses yet.">
+              <EmptyState
+                title="You haven't joined any courses yet."
+                action={
+                  <Link href="/courses/join" className={buttonClasses("secondary")}>
+                    Join a course
+                  </Link>
+                }
+              >
                 <p>Ask your instructor for a join code to join their course.</p>
               </EmptyState>
             }
@@ -142,11 +149,19 @@ export function MyCourses() {
         title="My Courses"
         description="Courses you teach and courses you take."
         actions={
-          canCreate ? (
-            <Link href="/courses/new" className={buttonClasses("primary")}>
-              Create course
+          <>
+            {canCreate ? (
+              <Link href="/courses/new" className={buttonClasses("primary")}>
+                Create course
+              </Link>
+            ) : null}
+            <Link
+              href="/courses/join"
+              className={buttonClasses(canCreate ? "secondary" : "primary")}
+            >
+              Join a course
             </Link>
-          ) : undefined
+          </>
         }
       />
       {body}
