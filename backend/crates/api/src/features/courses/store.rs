@@ -5,6 +5,8 @@
 //!
 //! - [`create_course`] inserts the course and the owner's membership in one
 //!   transaction.
+//! - [`update_course`] and [`change_status`] edit a course and move it through
+//!   its lifecycle. Both increment `courses.version`.
 //! - [`change_member_role`] and [`remove_member`] refuse to demote or remove the
 //!   owner.
 //! - [`transfer_ownership`] makes the new owner an instructor before switching
@@ -35,10 +37,12 @@ use sea_orm::{
 use thiserror::Error;
 
 use super::{
-    CourseStatus, NewCourse,
+    CourseChanges, CourseStatus, NewCourse,
     entities::{course, course_membership},
     membership::{CourseRole, NewCourseMembership},
+    models::now_utc,
     page::{Cursor, Page, PageRequest},
+    transition_status,
 };
 use crate::features::auth::identity::entities::user;
 
@@ -47,7 +51,7 @@ use crate::features::auth::identity::entities::user;
 pub(crate) type StoreResult<T> = Result<Result<T, MembershipError>, DbErr>;
 
 /// Expected, client-safe outcomes of a course or membership write.
-#[derive(Debug, Error, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Error, PartialEq, Eq)]
 pub enum MembershipError {
     /// The course does not exist.
     #[error("course not found")]
@@ -70,6 +74,15 @@ pub enum MembershipError {
     /// The change would leave the course owner without an instructor membership.
     #[error("the course owner must remain an instructor")]
     OwnerMustRemainInstructor,
+    /// The edit was based on an earlier version of the course.
+    #[error("the course has changed since it was read")]
+    StaleVersion,
+    /// The course is archived and therefore read-only.
+    #[error("the course is archived")]
+    CourseArchived,
+    /// The course cannot move from its current state to the requested one.
+    #[error("the course cannot move to the requested state")]
+    InvalidTransition,
 }
 
 /// Maps unique and foreign-key violations to domain errors; anything else stays a `DbErr`.
@@ -146,6 +159,97 @@ where
         txn.rollback().await?;
         return Err(error);
     }
+    txn.commit().await?;
+    Ok(Ok(course))
+}
+
+/// Decides whether an edit based on `version` may be applied to `course` as it is
+/// now.
+///
+/// # Errors
+///
+/// [`MembershipError::CourseArchived`] or [`MembershipError::StaleVersion`].
+pub(super) fn check_editable(course: &course::Model, version: u32) -> Result<(), MembershipError> {
+    if course.status == CourseStatus::Archived {
+        Err(MembershipError::CourseArchived)
+    } else if course.version != version {
+        Err(MembershipError::StaleVersion)
+    } else {
+        Ok(())
+    }
+}
+
+/// Edits a course that is still at `version`.
+///
+/// The check and the write share the course row lock, so of several concurrent
+/// edits based on one version exactly one succeeds. An empty edit changes nothing,
+/// not even the version.
+///
+/// # Errors
+///
+/// Domain: [`MembershipError::CourseNotFound`], [`MembershipError::CourseArchived`],
+/// [`MembershipError::StaleVersion`] or [`MembershipError::DuplicateCourseCode`].
+pub async fn update_course<C>(
+    db: &C,
+    course_id: Uuid,
+    version: u32,
+    changes: CourseChanges,
+) -> StoreResult<course::Model>
+where
+    C: TransactionTrait,
+{
+    let txn = db.begin().await?;
+    let Some(course) = lock_course(&txn, course_id).await? else {
+        return abort(txn, Ok(Err(MembershipError::CourseNotFound))).await;
+    };
+    if let Err(refusal) = check_editable(&course, version) {
+        return abort(txn, Ok(Err(refusal))).await;
+    }
+    if changes.is_empty() {
+        return abort(txn, Ok(Ok(course))).await;
+    }
+    match changes.apply_to(course).update(&txn).await {
+        Ok(course) => {
+            txn.commit().await?;
+            Ok(Ok(course))
+        }
+        Err(error) => {
+            // The owner is not edited, so no foreign key can fail here.
+            let outcome = classify(
+                error,
+                MembershipError::DuplicateCourseCode,
+                MembershipError::UnknownUser,
+            );
+            abort(txn, outcome).await
+        }
+    }
+}
+
+/// Moves a course to `target`, keeping memberships and coursework.
+///
+/// Transitions of one course are serialized by its row lock, so of several
+/// concurrent identical requests one succeeds and the rest are refused.
+///
+/// # Errors
+///
+/// Domain: [`MembershipError::CourseNotFound`] or
+/// [`MembershipError::InvalidTransition`].
+pub async fn change_status<C>(
+    db: &C,
+    course_id: Uuid,
+    target: CourseStatus,
+) -> StoreResult<course::Model>
+where
+    C: TransactionTrait,
+{
+    let txn = db.begin().await?;
+    let Some(course) = lock_course(&txn, course_id).await? else {
+        return abort(txn, Ok(Err(MembershipError::CourseNotFound))).await;
+    };
+    let Ok(update) = transition_status(&course, target, now_utc()) else {
+        return abort(txn, Ok(Err(MembershipError::InvalidTransition))).await;
+    };
+    let course = update.update(&txn).await?;
     txn.commit().await?;
     Ok(Ok(course))
 }
@@ -731,15 +835,154 @@ mod tests {
             );
         }
 
-        /// Moves a course straight to `status`, keeping the lifecycle checks valid.
-        async fn set_status(client: &DatabaseClient, course: course::Model, status: CourseStatus) {
-            let now = course.created_at;
-            let update = crate::features::courses::transition_status(&course, status, now)
-                .expect("a draft may move to any other state");
-            run(client, |db| {
-                Box::pin(async move { update.update(db).await.map(|_| ()) })
+        async fn set_status(
+            client: &DatabaseClient,
+            id: Uuid,
+            status: CourseStatus,
+        ) -> Result<course::Model, MembershipError> {
+            run(client, move |db| Box::pin(change_status(db, id, status))).await
+        }
+
+        async fn edit(
+            client: &DatabaseClient,
+            id: Uuid,
+            version: u32,
+            changes: CourseChanges,
+        ) -> Result<course::Model, MembershipError> {
+            run(client, move |db| {
+                Box::pin(update_course(db, id, version, changes))
             })
-            .await;
+            .await
+        }
+
+        fn rename(title: &str) -> CourseChanges {
+            CourseChanges::new(Some(title), None, None, None).unwrap()
+        }
+
+        #[tokio::test(flavor = "multi_thread")]
+        #[ignore = "requires the integration-test MySQL service"]
+        async fn edits_need_the_current_version_and_a_writable_course() {
+            let client = client().await;
+            let owner = new_user(&client).await;
+            let id = new_course(&client, owner).await.id;
+
+            let edited = edit(&client, id, 0, rename("Renamed")).await.unwrap();
+            assert_eq!((edited.title.as_str(), edited.version), ("Renamed", 1));
+            assert_eq!(
+                edit(&client, id, 0, rename("Lost")).await,
+                Err(MembershipError::StaleVersion)
+            );
+            let same = edit(&client, id, 1, CourseChanges::default()).await;
+            assert_eq!(same.unwrap().version, 1, "an empty edit changes nothing");
+
+            let archived = set_status(&client, id, CourseStatus::Archived).await;
+            assert_eq!(archived.unwrap().version, 2);
+            assert_eq!(
+                edit(&client, id, 2, rename("History")).await,
+                Err(MembershipError::CourseArchived)
+            );
+            assert_eq!(
+                edit(&client, Uuid::now_v7(), 0, rename("Ghost")).await,
+                Err(MembershipError::CourseNotFound)
+            );
+        }
+
+        #[tokio::test(flavor = "multi_thread")]
+        #[ignore = "requires the integration-test MySQL service"]
+        async fn edits_cannot_reuse_the_owners_code_and_term() {
+            let client = client().await;
+            let owner = new_user(&client).await;
+            let coded = NewCourse::new(owner, "Taken", Some("CSC101"), None, String::new());
+            run(&client, |db| Box::pin(create_course(db, coded.unwrap())))
+                .await
+                .unwrap();
+            let id = new_course(&client, owner).await.id;
+
+            let code =
+                |code| CourseChanges::new(None, Some(code), None, None).expect("valid code edit");
+            assert_eq!(
+                edit(&client, id, 0, code(Some("csc101"))).await,
+                Err(MembershipError::DuplicateCourseCode)
+            );
+            let edited = edit(&client, id, 0, code(Some("CSC102"))).await.unwrap();
+            assert_eq!(edited.code.as_deref(), Some("CSC102"));
+            let cleared = edit(&client, id, 1, code(None)).await.unwrap();
+            assert_eq!(cleared.code, None);
+        }
+
+        #[tokio::test(flavor = "multi_thread")]
+        #[ignore = "requires the integration-test MySQL service"]
+        async fn concurrent_edits_of_one_version_have_exactly_one_winner() {
+            let client = client().await;
+            let owner = new_user(&client).await;
+            let id = new_course(&client, owner).await.id;
+
+            let attempts: Vec<_> = (0..8)
+                .map(|n| {
+                    let client = client.clone();
+                    tokio::spawn(
+                        async move { edit(&client, id, 0, rename(&format!("Edit {n}"))).await },
+                    )
+                })
+                .collect();
+            let mut winners = Vec::new();
+            for attempt in attempts {
+                match attempt.await.expect("task should not panic") {
+                    Ok(course) => winners.push(course.title),
+                    Err(error) => assert_eq!(error, MembershipError::StaleVersion),
+                }
+            }
+            assert_eq!(winners.len(), 1);
+            let (stored, _) = run(&client, move |db| Box::pin(course_with_role(db, id, owner)))
+                .await
+                .unwrap();
+            assert_eq!((stored.title, stored.version), (winners.remove(0), 1));
+        }
+
+        #[tokio::test(flavor = "multi_thread")]
+        #[ignore = "requires the integration-test MySQL service"]
+        async fn concurrent_publications_have_exactly_one_winner_and_keep_members() {
+            let client = client().await;
+            let owner = new_user(&client).await;
+            let student = new_user(&client).await;
+            let id = new_course(&client, owner).await.id;
+            run(&client, move |db| {
+                Box::pin(add_member(db, id, student, CourseRole::Student))
+            })
+            .await
+            .unwrap();
+
+            let attempts: Vec<_> = (0..8)
+                .map(|_| {
+                    let client = client.clone();
+                    tokio::spawn(
+                        async move { set_status(&client, id, CourseStatus::Published).await },
+                    )
+                })
+                .collect();
+            let mut published = Vec::new();
+            for attempt in attempts {
+                match attempt.await.expect("task should not panic") {
+                    Ok(course) => published.push(course),
+                    Err(error) => assert_eq!(error, MembershipError::InvalidTransition),
+                }
+            }
+            assert_eq!(published.len(), 1);
+            let first_publication = published[0].published_at;
+            assert!(first_publication.is_some());
+
+            let archived = set_status(&client, id, CourseStatus::Archived).await;
+            assert!(archived.unwrap().archived_at.is_some());
+            let restored = set_status(&client, id, CourseStatus::Published)
+                .await
+                .unwrap();
+            assert_eq!(restored.published_at, first_publication);
+            assert_eq!(restored.archived_at, None);
+            assert_eq!(
+                set_status(&client, id, CourseStatus::Draft).await,
+                Err(MembershipError::InvalidTransition)
+            );
+            assert_eq!(memberships_of(&client, id).await, 2);
         }
 
         async fn list(
@@ -767,10 +1010,9 @@ mod tests {
                 CourseStatus::Published,
                 CourseStatus::Archived,
             ] {
-                let course = new_course(&client, teacher).await;
-                let id = course.id;
+                let id = new_course(&client, teacher).await.id;
                 if status != CourseStatus::Draft {
-                    set_status(&client, course, status).await;
+                    set_status(&client, id, status).await.unwrap();
                 }
                 run(&client, move |db| {
                     Box::pin(add_member(db, id, learner, CourseRole::Student))

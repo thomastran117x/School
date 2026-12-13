@@ -472,10 +472,30 @@ Routes live in `crates/api/src/features/courses/` and are mounted below `/api/co
 - Items: `{"id", "title", "code", "term", "status", "role", "joined_at"}`, where `role` is the caller's role in that course. `code` and `term` can be `null`.
 - Only memberships count, so an administrator sees the courses they belong to, not every course.
 
-**`GET /api/courses/{id}`** returns one course: `{"id", "title", "code", "term", "description", "status", "owner": {"id", "display_name"}, "role", "can_manage", "published_at", "archived_at", "created_at", "updated_at"}`.
+**`GET /api/courses/{id}`** returns one course: `{"id", "title", "code", "term", "description", "status", "owner": {"id", "display_name"}, "role", "can_manage", "published_at", "archived_at", "version", "created_at", "updated_at"}`. Every endpoint below returns the same body.
 
 - `role` is `null` for an administrator who is not a member. `can_manage` is for display only; the API authorizes every operation again.
 - `404` for a missing course and for one the caller may not see, with the same body.
+
+**`POST /api/courses`** creates a course.
+
+- The caller's current global role must be `INSTRUCTOR` or `ADMIN`; a student gets `403`. The caller becomes the owner and an `INSTRUCTOR` member in the same transaction.
+- Body: `title` (required, 1 to 200 characters), `code` (1 to 32), `term` (1 to 64) and `description` (up to 10 000). Unknown fields such as `status` or `owner_user_id` are `422` `unknown_field`.
+- `201` with `Location`. The course is always a `DRAFT`. `409` `duplicate_course_code` when the caller already owns a course with this code in this term.
+
+**`PATCH /api/courses/{id}`** edits `title`, `code`, `term` or `description`. It needs a manager of the course (an instructor member, or an audited administrator).
+
+- `version` is required: send the value from the course you loaded. If the course has changed since, the answer is `409` `stale_version` and nothing is written, so co-instructors cannot silently overwrite each other. Reload and apply the edit again.
+- An omitted field stays unchanged. `null` removes `code` or `term`, and is `422` for the other fields.
+- `409` `course_archived` for an archived course, `409` `duplicate_course_code` as above.
+
+**`POST /api/courses/{id}/publish`** and **`POST /api/courses/{id}/archive`** move a course through its lifecycle; both need a manager and take no body.
+
+- `publish` publishes a `DRAFT` or restores an `ARCHIVED` course. `archive` accepts a `DRAFT` or `PUBLISHED` course. Any other move, including repeating one, is `409` `invalid_transition`. There is no way back to `DRAFT`.
+- Archiving keeps every membership and all coursework, and members can still read the course. It only stops changes.
+- The status and version checks run again under the course row lock, so concurrent requests cannot both succeed.
+
+Each successful change emits an `audit` log event (`course_created`, `course_updated`, `course_published`, `course_archived`) with the caller and course ids, and invalidates the [course catalogue cache](#course-catalogue-cache).
 
 ### Authorization
 
@@ -655,6 +675,7 @@ A course is a learning course owned by a user, not an application-only offering.
 | `description` | `TEXT` | Required, may be empty; at most 10 000 characters |
 | `status` | `VARCHAR(16)` | `DRAFT` (default), `PUBLISHED`, or `ARCHIVED` |
 | `published_at`, `archived_at` | `DATETIME(6)` | Lifecycle timestamps, below |
+| `version` | `INT UNSIGNED` | Default 0; incremented by every edit and lifecycle change to detect lost updates |
 | `created_at`, `updated_at` | `DATETIME(6)` | Maintained by MySQL |
 
 Indexes: `idx_courses_owner_status (owner_user_id, status, created_at)` serves "my courses" listings and also covers the owner FK, and `idx_courses_status_created_at (status, created_at)` serves catalogue listings by status.
@@ -679,7 +700,9 @@ Indexes: `idx_courses_owner_status (owner_user_id, status, created_at)` serves "
 
 - `entities::course` maps the table. It does not derive `Serialize`, and it relates to the owning `user`.
 - `NewCourse` trims and bounds title, code, and term (counted in characters, with control characters rejected) and bounds the description. It always inserts `DRAFT` with a fresh UUIDv7, with no ID or status input.
-- `transition_status` applies `CourseStatus::can_transition_to` and sets only `status`, `published_at`, and `archived_at`, consistent with the checks above.
+- `CourseChanges` is the allow-list of editable fields, with the same rules as `NewCourse`.
+- `transition_status` applies `CourseStatus::can_transition_to` and sets only `status`, `published_at`, `archived_at`, and `version`, consistent with the checks above.
+- `store::update_course` and `store::change_status` apply both under the course row lock.
 
 **Future extensions.** Application deadlines, seat capacity, and enrollment policy are intentionally absent from the initial LMS. If they are needed, add them through a forward migration, either as nullable columns or a separate enrollment-policy table, and do not revive the legacy application workflow.
 

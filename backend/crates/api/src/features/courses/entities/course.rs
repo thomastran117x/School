@@ -31,6 +31,9 @@ pub struct Model {
     pub published_at: Option<DateTime>,
     /// When the course was archived (UTC); set exactly while archived.
     pub archived_at: Option<DateTime>,
+    /// Incremented by every edit and lifecycle change; edits name the version
+    /// they were based on.
+    pub version: u32,
     /// Creation time (UTC).
     pub created_at: DateTime,
     /// Last modification time (UTC).

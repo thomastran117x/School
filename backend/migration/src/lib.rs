@@ -12,6 +12,7 @@ mod m20261113_000004_create_course_memberships;
 mod m20261115_000006_create_local_credentials;
 mod m20261210_000007_add_user_session_version;
 mod m20261211_000008_add_instructor_role;
+mod m20261211_000009_add_course_version;
 
 use async_trait::async_trait;
 pub use sea_orm_migration::prelude::*;
@@ -31,6 +32,7 @@ impl MigratorTrait for Migrator {
             Box::new(m20261115_000006_create_local_credentials::Migration),
             Box::new(m20261210_000007_add_user_session_version::Migration),
             Box::new(m20261211_000008_add_instructor_role::Migration),
+            Box::new(m20261211_000009_add_course_version::Migration),
         ]
     }
 }

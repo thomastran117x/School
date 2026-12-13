@@ -41,9 +41,13 @@
 //!
 //! - `GET /mine` lists the courses the caller teaches or takes (COURSE-BE-02).
 //! - `GET /{course_id}` returns one course the caller may see (COURSE-BE-02).
+//! - `POST /` creates a draft course (COURSE-BE-03).
+//! - `PATCH /{course_id}`, `POST /{course_id}/publish` and
+//!   `POST /{course_id}/archive` edit a course and move it through its lifecycle
+//!   (COURSE-BE-03).
 
-// `require_member` and `require_student` wait for the content and submission
-// features; the manager predicates are used by the mutation APIs (#14).
+// `require_member` and `require_student` wait for the membership, content and
+// submission features.
 #[allow(dead_code)]
 pub(crate) mod access;
 // The cache is the contract for the catalogue read service and has no callers yet.
@@ -67,17 +71,26 @@ pub(crate) mod store;
 pub(crate) use membership::{CourseRole, NewCourseMembership};
 #[allow(unused_imports)]
 pub(crate) use models::{
-    CourseModelError, CourseStatus, MAX_CODE_CHARS, MAX_DESCRIPTION_CHARS, MAX_TERM_CHARS,
-    MAX_TITLE_CHARS, NewCourse, transition_status,
+    CourseChanges, CourseModelError, CourseStatus, MAX_CODE_CHARS, MAX_DESCRIPTION_CHARS,
+    MAX_TERM_CHARS, MAX_TITLE_CHARS, NewCourse, transition_status,
 };
 
-use axum::{Router, routing::get};
+use axum::{
+    Router,
+    routing::{get, post},
+};
 
 use crate::state::AppState;
 
 /// Builds the course router mounted below `/api/courses`.
 pub(crate) fn router() -> Router<AppState> {
     Router::new()
+        .route("/", post(handlers::create))
         .route("/mine", get(handlers::my_courses))
-        .route("/{course_id}", get(handlers::course))
+        .route(
+            "/{course_id}",
+            get(handlers::course).patch(handlers::update),
+        )
+        .route("/{course_id}/publish", post(handlers::publish))
+        .route("/{course_id}/archive", post(handlers::archive))
 }
