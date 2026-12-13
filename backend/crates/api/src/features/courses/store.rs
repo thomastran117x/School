@@ -24,8 +24,12 @@
 //! [`DatabaseClient::run`]: crate::infrastructure::DatabaseClient::run
 
 use sea_orm::{
-    ActiveModelTrait, ActiveValue::Set, ConnectionTrait, DatabaseTransaction, DbErr, EntityTrait,
-    IntoActiveModel, QuerySelect, SqlErr, TransactionTrait, prelude::Uuid,
+    ActiveModelTrait,
+    ActiveValue::Set,
+    ConnectionTrait, DatabaseTransaction, DbErr, EntityTrait, IntoActiveModel, JoinType,
+    QuerySelect, RelationTrait, SqlErr, TransactionTrait,
+    prelude::{Expr, Uuid},
+    sea_query::IntoCondition,
 };
 use thiserror::Error;
 
@@ -173,6 +177,39 @@ where
             MembershipError::UnknownCourseOrUser,
         ),
     }
+}
+
+/// Reads a course together with `user_id`'s role in it, in one query.
+///
+/// Returns `None` when the course does not exist, and a `None` role when the user
+/// is not a member. This is the lookup behind the course guard, so it applies no
+/// visibility rule itself.
+///
+/// # Errors
+///
+/// Returns the `DbErr` when the query fails.
+pub async fn course_with_role<C>(
+    db: &C,
+    course_id: Uuid,
+    user_id: Uuid,
+) -> Result<Option<(course::Model, Option<CourseRole>)>, DbErr>
+where
+    C: ConnectionTrait,
+{
+    let membership_of_user =
+        course::Relation::Memberships
+            .def()
+            .on_condition(move |_course, membership| {
+                Expr::col((membership, course_membership::Column::UserId))
+                    .eq(user_id)
+                    .into_condition()
+            });
+    Ok(course::Entity::find_by_id(course_id)
+        .join(JoinType::LeftJoin, membership_of_user)
+        .select_also(course_membership::Entity)
+        .one(db)
+        .await?
+        .map(|(course, membership)| (course, membership.map(|membership| membership.role))))
 }
 
 /// Returns the user's role in the course, or `None` when they are not a member.
@@ -532,6 +569,46 @@ mod tests {
                 Err(MembershipError::UnknownCourseOrUser)
             );
             assert_eq!(role_of(&client, id, unknown).await, None);
+        }
+
+        #[tokio::test(flavor = "multi_thread")]
+        #[ignore = "requires the integration-test MySQL service"]
+        async fn course_lookups_return_only_the_asking_users_role() {
+            let client = client().await;
+            let owner = new_user(&client).await;
+            let student = new_user(&client).await;
+            let stranger = new_user(&client).await;
+            let id = new_course(&client, owner).await.id;
+            // The student teaches another course, which must not leak into this one.
+            let other = new_course(&client, student).await.id;
+            run(&client, move |db| {
+                Box::pin(add_member(db, id, student, CourseRole::Student))
+            })
+            .await
+            .expect("student should be added");
+
+            for (course_id, user_id, role) in [
+                (id, owner, Some(CourseRole::Instructor)),
+                (id, student, Some(CourseRole::Student)),
+                (id, stranger, None),
+                (other, student, Some(CourseRole::Instructor)),
+                (other, owner, None),
+            ] {
+                let (course, found) = run(&client, move |db| {
+                    Box::pin(course_with_role(db, course_id, user_id))
+                })
+                .await
+                .expect("the course exists");
+                assert_eq!((course.id, found), (course_id, role));
+            }
+            let unknown = Uuid::now_v7();
+            assert_eq!(
+                run(&client, move |db| Box::pin(course_with_role(
+                    db, unknown, owner
+                )))
+                .await,
+                None
+            );
         }
 
         #[tokio::test(flavor = "multi_thread")]

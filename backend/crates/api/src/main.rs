@@ -35,7 +35,7 @@ use features::{
         service::DefaultAuthService,
         step_up::{DefaultStepUpService, RedisStepUpStore},
     },
-    courses::cache::CourseCache,
+    courses::{cache::CourseCache, service::DefaultCourseService},
     health::DatastoreHealthService,
     mail::{
         outbox::RedisMailOutbox,
@@ -185,6 +185,7 @@ async fn serve(settings: config::Settings) -> anyhow::Result<()> {
         step_ups,
         refresh_sessions.clone(),
     ));
+    let courses = Arc::new(DefaultCourseService::new(database.clone()));
     let course_cache = Arc::new(CourseCache::new(
         redis.clone(),
         settings.course_cache.clone(),
@@ -217,6 +218,7 @@ async fn serve(settings: config::Settings) -> anyhow::Result<()> {
         oidc,
         step_up,
         users,
+        courses,
         course_cache,
         metrics: metrics.clone(),
         rate_limiter,

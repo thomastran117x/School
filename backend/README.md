@@ -482,7 +482,33 @@ async fn publish_course(account: ActiveAccount, …) -> Result<…, AppError> {
 - **Token roles are snapshots.** A demoted admin keeps passing `AdminPrincipal`, and a disabled account keeps passing token-only guards, until the access token expires (at most `JWT_ACCESS_TOKEN_TTL_SECONDS`). Mutations must therefore use `ActiveAccount`, which sees the change on the next request. Refresh also re-reads the account, so the next access token carries the new role, or no token is issued for a closed account.
 - **Roles match exactly.** An admin does not pass `StudentPrincipal`. Routes open to every signed-in user take `AuthenticatedPrincipal`, and routes open to several roles use `ActiveAccount::require_any_role`.
 - **Object ownership is enforced in queries**, not only at the route. Load rows filtered by `principal.user_id()`, for example `/api/users/me` reads only the caller's row. Never accept an owner id from the client.
+- **Course permissions** come from memberships, through the course guard described next, never from a global role alone.
 - **No elevation path.** Signup rejects `role` and every other unknown field, and accounts are created as `STUDENT`. No endpoint assigns `ADMIN`. Only an administrator can assign the global `INSTRUCTOR` role (see "Instructor provisioning" above), and it only allows creating courses. Course-scoped instructor and student permissions come from memberships through the course guard (#117), not from global roles.
+
+#### Course-scoped authorization
+
+Routes inside a course (content, assignments, files, grades) take the `CourseAccess` extractor from `features/courses/access.rs`. It needs a `{course_id}` path segment. It runs `ActiveAccount`, then reads the course and the caller's membership from MySQL in one query. The course role never comes from the request or the access token.
+
+| Caller | Draft course | Published or archived course | `require_manager` |
+| --- | --- | --- | --- |
+| Course `INSTRUCTOR` | visible | visible | allowed |
+| Course `STUDENT` | `404` | visible | `403` |
+| Not a member, including a global `INSTRUCTOR` | `404` | `404` | `404` |
+| Global `ADMIN` | visible, audited | visible, audited | allowed, audited |
+
+```rust
+async fn create_module(access: CourseAccess, …) -> Result<…, AppError> {
+    access.require_manager()?;   // course instructor, or an audited administrator
+    access.require_writable()?;  // 409 course_archived
+    …
+}
+```
+
+- **Predicates.** `require_member` (any membership), `require_student` (takes the course; instructors and administrators do not pass), `require_manager` and `require_writable`. `can_manage` answers the same question as `require_manager` without auditing, for shaping a response.
+- **No existence disclosure.** A hidden course and a missing one return the same `404` `not_found`. `403` is used only when the caller can already see the course. A missing or invalid token, or a closed account, is `401` before the path is read; a malformed id is `400`; a MySQL outage is `503`.
+- **Roles are per course.** A user can be an `INSTRUCTOR` in one course and a `STUDENT` in another. A course role grants nothing outside the course.
+- **Administrator override.** It is the only way a global role opens a course. Each use emits an `audit` log event (`admin_course_access`, `admin_course_manage`) with the administrator and course ids. It does not make the administrator a member.
+- **Recheck on write.** The guard's view can be stale by the time a write runs. Writes that depend on the course status must check it again under the course row lock.
 
 ### Identity model
 
