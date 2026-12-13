@@ -107,12 +107,18 @@ describe("My Courses", () => {
     expect(await screen.findByText("You haven't joined any courses yet.")).toBeInTheDocument();
     expect(screen.getByText(/Ask your instructor for a join code/)).toBeInTheDocument();
     expect(screen.queryByRole("region", { name: "Teaching" })).not.toBeInTheDocument();
+    expect(screen.queryByRole("link", { name: /Create/ })).not.toBeInTheDocument();
   });
 
-  it("shows an instructor an empty Teaching section", async () => {
+  it("shows an instructor an empty Teaching section and how to create a course", async () => {
     setup("INSTRUCTOR", () => json(200, page([])));
     const teaching = await screen.findByRole("region", { name: "Teaching" });
     expect(within(teaching).getByText("You aren't teaching any courses yet.")).toBeInTheDocument();
+    expect(within(teaching).getByRole("link", { name: "Create a course" })).toHaveAttribute(
+      "href",
+      "/courses/new",
+    );
+    expect(screen.getByRole("link", { name: "Create course" })).toHaveAttribute("href", "/courses/new");
     expect(screen.getByRole("region", { name: "Enrolled" })).toBeInTheDocument();
   });
 

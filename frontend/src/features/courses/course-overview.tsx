@@ -15,7 +15,7 @@ const SECTIONS: { label: string; description: string; segment?: string }[] = [
 
 /** The course's front page: what it is, who teaches it, and where to go next. */
 export function CourseOverview() {
-  const { course } = useCourse();
+  const { course, preview } = useCourse();
 
   return (
     <div className="flex flex-col gap-8">
@@ -27,7 +27,7 @@ export function CourseOverview() {
           </p>
         </Alert>
       ) : null}
-      {course.status === "DRAFT" && course.can_manage ? (
+      {course.status === "DRAFT" && course.can_manage && !preview ? (
         <Alert title="This course is a draft.">
           <p>Only instructors can see it. Students can join once it&apos;s published.</p>
         </Alert>

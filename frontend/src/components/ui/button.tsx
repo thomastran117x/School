@@ -1,6 +1,6 @@
 import type { ButtonHTMLAttributes } from "react";
 
-type Variant = "primary" | "secondary" | "destructive" | "ghost";
+export type Variant = "primary" | "secondary" | "destructive" | "ghost";
 
 const variants: Record<Variant, string> = {
   primary:
@@ -18,6 +18,14 @@ export interface ButtonProps extends ButtonHTMLAttributes<HTMLButtonElement> {
   pending?: boolean;
   /** Label shown while pending, e.g. "Signing in…". */
   pendingLabel?: string;
+}
+
+/**
+ * The classes of a button `variant`, for a link that should look like a button
+ * (navigation stays a link; actions stay buttons).
+ */
+export function buttonClasses(variant: Variant = "primary", className = ""): string {
+  return `inline-flex min-h-11 items-center justify-center rounded-md px-4 text-sm font-semibold transition-colors duration-150 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-focus disabled:cursor-not-allowed disabled:opacity-70 ${variants[variant]} ${className}`;
 }
 
 /**
@@ -40,7 +48,7 @@ export function Button({
       type={type}
       disabled={disabled || pending}
       aria-busy={pending || undefined}
-      className={`inline-flex min-h-11 items-center justify-center rounded-md px-4 text-sm font-semibold transition-colors duration-150 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-focus disabled:cursor-not-allowed disabled:opacity-70 ${variants[variant]} ${className}`}
+      className={buttonClasses(variant, className)}
       {...props}
     >
       {pending && pendingLabel ? pendingLabel : children}

@@ -1,4 +1,4 @@
-import { render, screen, within } from "@testing-library/react";
+import { render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { Activity } from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -70,7 +70,7 @@ describe("course overview", () => {
     const tabs = screen.getByRole("navigation", { name: "Course sections" });
     expect(within(tabs).getByRole("link", { name: "Overview" })).toHaveAttribute("aria-current", "page");
     expect(screen.getByRole("navigation", { name: "Breadcrumb" })).toHaveTextContent("My Courses");
-    expect(document.title).toBe("Algebra · School");
+    await waitFor(() => expect(document.title).toBe("Algebra · School"));
     const [, init] = api.callsTo(`/api/courses/${COURSE_ID}`)[0];
     expect(new Headers(init?.headers).get("Authorization")).toBe("Bearer header.claims.signature");
   });

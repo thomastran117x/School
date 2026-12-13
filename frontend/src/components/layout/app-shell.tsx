@@ -29,6 +29,10 @@ export interface NavItem {
 /** The main navigation a role may use. */
 export function navItems(role: Role): NavItem[] {
   const items: NavItem[] = [{ href: "/courses", label: "My Courses" }];
+  // A hint only: the API checks the current role when a course is created.
+  if (role === "INSTRUCTOR" || role === "ADMIN") {
+    items.push({ href: "/courses/new", label: "New course" });
+  }
   if (role === "ADMIN") items.push({ href: "/admin", label: "Administration" });
   return items;
 }
@@ -36,6 +40,13 @@ export function navItems(role: Role): NavItem[] {
 /** Whether `href` is the current section, so nested pages keep it active. */
 export function isActive(pathname: string, href: string): boolean {
   return pathname === href || pathname.startsWith(`${href}/`);
+}
+
+/** The one item to mark current: the most specific match, so `/courses/new` is not also My Courses. */
+export function activeHref(pathname: string, items: NavItem[]): string | null {
+  const matches = items.filter((item) => isActive(pathname, item.href));
+  matches.sort((a, b) => b.href.length - a.href.length);
+  return matches[0]?.href ?? null;
 }
 
 const NAV_LINK =
@@ -147,6 +158,7 @@ function TopBar({ user, onSignOut }: { user: SessionUser | null; onSignOut: () =
   const menuId = useId();
   const toggle = useRef<HTMLButtonElement>(null);
   const items = user ? navItems(user.role) : [];
+  const current = activeHref(pathname, items);
 
   const closeMenu = useCallback((returnFocus: boolean) => {
     setMenuOpen(false);
@@ -185,7 +197,7 @@ function TopBar({ user, onSignOut }: { user: SessionUser | null; onSignOut: () =
                   <li key={item.href}>
                     <Link
                       href={item.href}
-                      aria-current={isActive(pathname, item.href) ? "page" : undefined}
+                      aria-current={current === item.href ? "page" : undefined}
                       className={NAV_LINK}
                     >
                       {item.label}
@@ -218,7 +230,7 @@ function TopBar({ user, onSignOut }: { user: SessionUser | null; onSignOut: () =
                 <li key={item.href}>
                   <Link
                     href={item.href}
-                    aria-current={isActive(pathname, item.href) ? "page" : undefined}
+                    aria-current={current === item.href ? "page" : undefined}
                     onClick={() => closeMenu(false)}
                     className={`${NAV_LINK} w-full`}
                   >

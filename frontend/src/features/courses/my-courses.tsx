@@ -4,7 +4,7 @@ import Link from "next/link";
 import { useCallback, useEffect, useEffectEvent, useState, type ReactNode } from "react";
 
 import { Badge } from "@/components/ui/badge";
-import { Button } from "@/components/ui/button";
+import { Button, buttonClasses } from "@/components/ui/button";
 import { PageHeader } from "@/components/ui/page-header";
 import { EmptyState, ErrorState, LoadingState } from "@/components/ui/states";
 import { FormErrorAlert, loadFailure, type FormError } from "@/lib/api/errors";
@@ -104,7 +104,16 @@ export function MyCourses() {
             role="INSTRUCTOR"
             initial={load.teaching}
             empty={
-              <EmptyState title="You aren't teaching any courses yet.">
+              <EmptyState
+                title="You aren't teaching any courses yet."
+                action={
+                  canCreate ? (
+                    <Link href="/courses/new" className={buttonClasses("secondary")}>
+                      Create a course
+                    </Link>
+                  ) : undefined
+                }
+              >
                 <p>Courses you create appear here.</p>
               </EmptyState>
             }
@@ -129,7 +138,17 @@ export function MyCourses() {
 
   return (
     <div className="flex flex-col gap-8">
-      <PageHeader title="My Courses" description="Courses you teach and courses you take." />
+      <PageHeader
+        title="My Courses"
+        description="Courses you teach and courses you take."
+        actions={
+          canCreate ? (
+            <Link href="/courses/new" className={buttonClasses("primary")}>
+              Create course
+            </Link>
+          ) : undefined
+        }
+      />
       {body}
     </div>
   );
