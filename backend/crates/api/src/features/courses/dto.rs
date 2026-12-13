@@ -11,7 +11,7 @@ use super::{
     models::{now_utc, valid_code, valid_description, valid_term, valid_title},
     page::MAX_LIMIT,
     service::LiveJoinCode,
-    store::{MyCourse, Redemption},
+    store::{MyCourse, Redemption, RosterMember},
 };
 use crate::error::{AppError, FieldError};
 
@@ -293,6 +293,47 @@ impl From<Redemption> for JoinCourseResponse {
             course_id: redemption.course_id,
             role: redemption.role,
             already_member: !redemption.joined,
+        }
+    }
+}
+
+/// Query of `GET /api/courses/{course_id}/members`.
+#[derive(Debug, Deserialize, Validate)]
+pub struct RosterQuery {
+    /// Only members with this role.
+    pub role: Option<CourseRole>,
+    /// Page size, 1 to 100; 20 when absent.
+    #[validate(range(min = 1, max = MAX_LIMIT))]
+    pub limit: Option<u64>,
+    /// `next_cursor` of the previous page.
+    pub cursor: Option<String>,
+}
+
+/// One entry of `GET /api/courses/{course_id}/members`.
+#[derive(Serialize)]
+pub struct MemberResponse {
+    /// The member's account id.
+    pub user_id: Uuid,
+    /// Display name.
+    pub display_name: String,
+    /// Role in the course.
+    pub role: CourseRole,
+    /// When the member joined, RFC 3339 in UTC.
+    pub joined_at: String,
+    /// Email address. Absent unless the caller manages the course.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub email: Option<String>,
+}
+
+impl MemberResponse {
+    /// Shapes a roster row, dropping the email address unless `with_email`.
+    pub fn new(member: RosterMember, with_email: bool) -> Self {
+        Self {
+            user_id: member.user_id,
+            display_name: member.display_name,
+            role: member.role,
+            joined_at: rfc3339(member.joined_at),
+            email: member.email.filter(|_| with_email),
         }
     }
 }

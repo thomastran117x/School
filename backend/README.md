@@ -513,6 +513,20 @@ Routes live in `crates/api/src/features/courses/` and are mounted below `/api/co
 - `404` `invalid_join_code` for **every** unusable code: unknown, mistyped, replaced, disabled or expired, or the course is not published. The reason is never disclosed.
 - `429` over the per-user limit and `503` `rate_limit_unavailable` when Redis is down, so codes cannot be guessed during an outage. Failed and successful attempts both count.
 
+**`GET /api/courses/{id}/members`** lists who teaches and takes a course.
+
+- Every member may read it, also after the course is archived. Nonmembers get `404`.
+- Instructors come first, then members by join time. Optional filter `role`; paginated like the other listings.
+- Items: `{"user_id", "display_name", "role", "joined_at"}`. Managers of the course also get `email`; for everyone else the field is absent.
+- Accounts that are deleted or awaiting deletion are left out. Their memberships stay in the database.
+
+**`POST /api/courses/{id}/leave`** ends the caller's own membership. `204`.
+
+- `409` `owner_must_remain` for the course owner. The owner is always an instructor, so a course can never lose its last one.
+- `409` `course_archived` for an archived course, whose memberships are frozen so coursework and grades keep their context.
+- `403` for an administrator who is not a member. A caller who has already left gets `404`, like any nonmember.
+- A student who left can join again with a valid code. Leaving emits a `course_left` audit event.
+
 **How codes are stored.** A code is 12 characters of Crockford base32 (60 random bits), shown as `XXXX-XXXX-XXXX`. MySQL never holds it in clear text: `course_join_codes` has an HMAC-SHA-256 digest for lookup, and the code under AES-256-GCM, bound to its course, so instructors can read it again. Both keys are derived from `COURSE_JOIN_CODE_KEY`, so a copy of the database alone reveals no code.
 
 **Concurrency.** A redemption locks the course row shared and then reads the code again with a lock, so it cannot slip past a concurrent replacement, disabling or archiving. The membership primary key decides concurrent redemptions by one user. A generated code that collides, and a redemption that MySQL picks as a deadlock victim, are retried at most three times in total.
@@ -771,7 +785,7 @@ InnoDB appends the primary key to secondary indexes, so both listings can join t
 **Owner invariant.** The owner of a course always holds an `INSTRUCTOR` membership of it. The schema cannot express this rule without circular foreign keys or triggers, and the project uses neither. `features/courses/store.rs` enforces it instead:
 
 - `create_course` inserts the course and the owner's `INSTRUCTOR` membership in one transaction. If either insert fails, nothing is written.
-- `change_member_role` and `remove_member` refuse to demote or remove the owner (`OwnerMustRemainInstructor`).
+- `change_member_role` and `remove_member` refuse to demote or remove the owner (`OwnerMustRemainInstructor`). `remove_member` also refuses any removal from an archived course (`CourseArchived`).
 - `transfer_ownership` first makes the new owner an `INSTRUCTOR`, inserting a membership or promoting a `STUDENT`, then updates `courses.owner_user_id`. The previous owner stays an `INSTRUCTOR` until removed separately.
 
 Course writes must go through these functions. Any other path that writes `courses.owner_user_id` or the owner's membership must keep the invariant.

@@ -24,7 +24,9 @@ use super::{
     join_code::{JoinCode, JoinCodeCipher},
     membership::CourseRole,
     page::{Page, PageRequest},
-    store::{self, MembershipError, MyCourse, MyCoursesFilter, Redemption, StoreResult},
+    store::{
+        self, MembershipError, MyCourse, MyCoursesFilter, Redemption, RosterMember, StoreResult,
+    },
 };
 use crate::{
     error::AppError,
@@ -186,6 +188,19 @@ pub trait CourseService: Send + Sync {
     /// Every unusable code fails with the same
     /// [`MembershipError::InvalidJoinCode`], whatever the reason.
     async fn redeem_join_code(&self, code: &str, user_id: Uuid) -> Result<Redemption, CourseError>;
+
+    /// Lists the members of a course, instructors first. The rows include email
+    /// addresses, which callers may show only to managers of the course.
+    async fn roster(
+        &self,
+        course_id: Uuid,
+        role: Option<CourseRole>,
+        page: PageRequest,
+    ) -> Result<Page<RosterMember>, CourseError>;
+
+    /// Ends `user_id`'s own membership of a course. Refused for the owner and for
+    /// an archived course.
+    async fn leave(&self, course_id: Uuid, user_id: Uuid) -> Result<(), CourseError>;
 }
 
 /// [`CourseService`] backed by MySQL.
@@ -382,6 +397,25 @@ impl CourseService for DefaultCourseService {
                 Ok(outcome) => return Ok(outcome?),
             }
         }
+    }
+
+    async fn roster(
+        &self,
+        course_id: Uuid,
+        role: Option<CourseRole>,
+        page: PageRequest,
+    ) -> Result<Page<RosterMember>, CourseError> {
+        self.database
+            .run(move |db| Box::pin(store::roster(db, course_id, role, page)))
+            .await
+            .map_err(|error| unavailable("roster", &error))
+    }
+
+    async fn leave(&self, course_id: Uuid, user_id: Uuid) -> Result<(), CourseError> {
+        self.write("leave", move |db| {
+            Box::pin(store::remove_member(db, course_id, user_id))
+        })
+        .await
     }
 }
 
@@ -609,6 +643,42 @@ pub(crate) mod tests {
 
         async fn disable_join_code(&self, course_id: Uuid) -> Result<(), CourseError> {
             self.codes.lock().unwrap().remove(&course_id);
+            Ok(())
+        }
+
+        /// Returns every member on one page; ordering and paging are covered by the
+        /// MySQL store tests.
+        async fn roster(
+            &self,
+            course_id: Uuid,
+            role: Option<CourseRole>,
+            _page: PageRequest,
+        ) -> Result<Page<RosterMember>, CourseError> {
+            let items = self
+                .roles
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|((course, _), held)| {
+                    *course == course_id && role.is_none_or(|role| role == **held)
+                })
+                .map(|((_, user), role)| RosterMember {
+                    user_id: *user,
+                    display_name: "Member".to_owned(),
+                    email: Some("member@example.com".to_owned()),
+                    role: *role,
+                    joined_at: DateTime::default(),
+                })
+                .collect();
+            Ok(Page { items, next: None })
+        }
+
+        async fn leave(&self, course_id: Uuid, user_id: Uuid) -> Result<(), CourseError> {
+            let course = self.courses.lock().unwrap()[&course_id].clone();
+            if course.owner_user_id == user_id {
+                return Err(MembershipError::OwnerMustRemainInstructor.into());
+            }
+            self.roles.lock().unwrap().remove(&(course_id, user_id));
             Ok(())
         }
 

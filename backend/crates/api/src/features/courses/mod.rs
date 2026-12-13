@@ -48,9 +48,10 @@
 //! - `GET`, `POST` and `DELETE /{course_id}/join-code` read, replace and disable
 //!   the [join code](crate::features::courses::join_code) (ENROL-BE-03).
 //! - `POST /join` redeems a join code (ENROL-BE-03).
+//! - `GET /{course_id}/members` lists the roster and `POST /{course_id}/leave`
+//!   ends the caller's own membership (ENROL-BE-02).
 
-// `require_member` and `require_student` wait for the membership, content and
-// submission features.
+// `require_student` waits for the submission features.
 #[allow(dead_code)]
 pub(crate) mod access;
 // The cache is the contract for the catalogue read service and has no callers yet.
@@ -67,7 +68,7 @@ mod membership;
 mod models;
 pub(crate) mod page;
 pub(crate) mod service;
-// Most store operations get their callers with the mutation and membership APIs.
+// Role changes and ownership transfer have no endpoints yet.
 #[allow(dead_code)]
 pub(crate) mod store;
 
@@ -98,6 +99,8 @@ pub(crate) fn router() -> Router<AppState> {
         )
         .route("/{course_id}/publish", post(handlers::publish))
         .route("/{course_id}/archive", post(handlers::archive))
+        .route("/{course_id}/members", get(handlers::members))
+        .route("/{course_id}/leave", post(handlers::leave))
         .route(
             "/{course_id}/join-code",
             get(handlers::join_code)
