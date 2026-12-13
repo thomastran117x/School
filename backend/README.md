@@ -464,7 +464,9 @@ The operation that needs the marker spends it, so one reauthentication authorize
 
 ### Course API
 
-Routes live in `crates/api/src/features/courses/` and are mounted below `/api/courses`. Every route needs `Authorization: Bearer` and re-reads the account from MySQL, so a closed account gets `401`. Responses set `Cache-Control: no-store`; times are RFC 3339 in UTC. Who may see or change a course is defined in [Course-scoped authorization](#course-scoped-authorization). There is no course application or admin approval: membership is the only way into a course.
+Routes live in `crates/api/src/features/courses/` and are mounted below `/api/courses`. Every route needs `Authorization: Bearer` and re-reads the account from MySQL, so a closed account gets `401`. Responses set `Cache-Control: no-store`; times are RFC 3339 in UTC. Who may see or change a course is defined in [Course-scoped authorization](#course-scoped-authorization). Membership is the only way into a course, and a join code is the only way for a student to get one.
+
+> **Out of scope for the LMS MVP:** course applications, waiting lists, seat limits and administrator approval of enrolments. The former application workflow was removed and must not be reintroduced. Students join a published course directly with a join code.
 
 **Visibility.** A `DRAFT` course is visible only to its instructors. `PUBLISHED` and `ARCHIVED` courses are visible to every member; an archived course stays readable so members keep their history. Nonmembers see nothing, even of a published course: there is no public catalogue. Global administrators can open any course, which is audited.
 
@@ -821,7 +823,7 @@ Prefer a forward corrective migration after a release has reached a shared envir
 
 Use `migration reset`, `migration refresh`, and `migration fresh` only against disposable local or CI databases. MySQL commits data-definition statements implicitly. If a migration fails, inspect `migration status` and the actual schema before retrying. Do not expect API restarts to repair the schema. For an ambiguous or destructive partial failure, stop deployment and restore the verified backup or ship a reviewed corrective migration.
 
-The migration contract test uses the isolated Compose database to exercise clean apply, idempotent reapply, constraints, index coverage, full rollback, and reapplication. `scripts/integration-test.sh` also runs the MySQL-backed course store tests, which cover transactional course creation, membership constraints, concurrent duplicate memberships, and ownership transfer racing member removal:
+The migration contract test uses the isolated Compose database to exercise clean apply, idempotent reapply, constraints, index coverage, full rollback, and reapplication. `scripts/integration-test.sh` also runs the MySQL-backed course store tests, which cover transactional course creation, membership constraints, concurrent duplicate memberships, join codes, rosters, and ownership transfer racing member removal. It then runs the course workflow end to end (`features/courses/e2e_tests.rs`), which sends HTTP requests through the whole router on real MySQL and Redis with injected access tokens, and once more with `curl` against the running API:
 
 ```bash
 bash scripts/test-migrations.sh
