@@ -1,5 +1,6 @@
 import { render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
+import { Activity } from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { AppShell } from "@/components/layout/app-shell";
@@ -65,6 +66,32 @@ describe("new course", () => {
       description: "Line one\nLine two",
     });
     expect(screen.getByText("New courses start as drafts.")).toBeInTheDocument();
+  });
+
+  it("starts empty on the next visit after a course was created", async () => {
+    // The router hides the page with <Activity> when it opens the new course.
+    mockApi({
+      "/api/auth/refresh": () => json(200, tokensFor("INSTRUCTOR")),
+      "/api/courses": () => json(201, courseFixture({ status: "DRAFT" })),
+    });
+    const view = (mode: "visible" | "hidden") => (
+      <SessionProvider>
+        <AppShell>
+          <Activity mode={mode}>
+            <NewCourse />
+          </Activity>
+        </AppShell>
+      </SessionProvider>
+    );
+    const { rerender } = render(view("visible"));
+    const user = userEvent.setup();
+    await user.type(await titleField(), "Algebra");
+    await user.click(screen.getByRole("button", { name: "Create course" }));
+    await waitFor(() => expect(router.push).toHaveBeenCalled());
+
+    rerender(view("hidden"));
+    rerender(view("visible"));
+    expect(screen.getByRole("textbox", { name: "Title" })).toHaveValue("");
   });
 
   it("checks the fields before sending anything", async () => {

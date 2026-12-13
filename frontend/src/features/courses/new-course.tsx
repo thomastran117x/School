@@ -1,7 +1,7 @@
 "use client";
 
 import { useRouter } from "next/navigation";
-import { useState } from "react";
+import { useLayoutEffect, useRef, useState } from "react";
 
 import { Alert } from "@/components/ui/alert";
 import { PageHeader } from "@/components/ui/page-header";
@@ -41,6 +41,19 @@ export function NewCourse() {
   const [formError, setFormError] = useState<FormError | null>(null);
   // The API checks the current role; a stale session may still claim it.
   const [refused, setRefused] = useState(false);
+  // The router keeps this page mounted (hidden) after it opens the new course;
+  // a later visit must start from an empty form, not the course just created.
+  const [formKey, setFormKey] = useState(0);
+  const created = useRef(false);
+  useLayoutEffect(
+    () => () => {
+      if (!created.current) return;
+      created.current = false;
+      setFormKey((key) => key + 1);
+      setFormError(null);
+    },
+    [],
+  );
 
   if (refused || !canCreateCourses(user?.role)) {
     return (
@@ -60,6 +73,7 @@ export function NewCourse() {
     setFormError(null);
     try {
       const course = await authed((token) => createCourse(token, createRequest(values)));
+      created.current = true;
       router.push(`/courses/${course.id}`);
     } catch (error) {
       if (error instanceof SessionEnded) return;
@@ -86,6 +100,7 @@ export function NewCourse() {
     <div className="flex flex-col gap-8">
       <PageHeader title="New course" description="Set up the course students will join." />
       <CourseForm
+        key={formKey}
         initial={EMPTY}
         submitLabel="Create course"
         pendingLabel="Creating…"

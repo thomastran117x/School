@@ -1,7 +1,7 @@
 "use client";
 
 import Link from "next/link";
-import { useState } from "react";
+import { useLayoutEffect, useState } from "react";
 
 import { Alert } from "@/components/ui/alert";
 import { Button } from "@/components/ui/button";
@@ -57,6 +57,9 @@ export function EditCourse() {
   const { course, reload, replaceCourse } = useCourse();
   const authed = useAuthed();
   const [notice, setNotice] = useState<Notice | null>(null);
+  // The router keeps this page mounted (hidden) between visits; an old
+  // "Changes saved." must not greet the next one.
+  useLayoutEffect(() => () => setNotice(null), []);
   const [reloading, setReloading] = useState(false);
   const overview = `/courses/${course.id}`;
 
