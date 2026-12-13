@@ -31,6 +31,34 @@ export interface MyCourse {
   joined_at: string;
 }
 
+/** The course owner as shown to members; no email address. */
+export interface CourseOwner {
+  id: string;
+  display_name: string;
+}
+
+/** A course's detail (`GET /api/courses/{id}`), also returned by every course mutation. */
+export interface Course {
+  id: string;
+  title: string;
+  code: string | null;
+  term: string | null;
+  /** May be empty. */
+  description: string;
+  status: CourseStatus;
+  owner: CourseOwner;
+  /** The caller's membership, or `null` for an administrator who is not a member. */
+  role: CourseRole | null;
+  /** Display hint: the caller may edit and manage the course. The API decides. */
+  can_manage: boolean;
+  published_at: string | null;
+  archived_at: string | null;
+  /** Sent back on edit, so a concurrent change is detected. */
+  version: number;
+  created_at: string;
+  updated_at: string;
+}
+
 /** Filters for {@link listMyCourses}. */
 export interface MyCoursesQuery {
   role?: CourseRole;
@@ -62,4 +90,12 @@ export function listMyCourses(
     `/api/courses/mine${query({ role, status, cursor, limit })}`,
     { accessToken },
   );
+}
+
+/**
+ * `GET /api/courses/{id}`. A missing course and one the caller may not see both
+ * answer `404 not_found`; a malformed id answers `400`.
+ */
+export function getCourse(accessToken: string, courseId: string): Promise<Course> {
+  return apiRequest<Course>(`/api/courses/${encodeURIComponent(courseId)}`, { accessToken });
 }
