@@ -26,7 +26,7 @@
 //!
 //! The general policy is applied globally in [`crate::app`]. Authentication routes
 //! add `route_layer(from_fn_with_state(limiter.ip_limit(policies.auth_ip), limit_by_ip))`
-//! and call [`RateLimiter::check_account`] with `policies.auth_account` after the body
+//! and call [`RateLimiter::enforce_account`] with `policies.auth_account` after the body
 //! has been validated (extractors consume the body, so a layer cannot see the account).
 // The auth policies are consumed once the authentication routes land (AUTH-07).
 #![allow(dead_code)]

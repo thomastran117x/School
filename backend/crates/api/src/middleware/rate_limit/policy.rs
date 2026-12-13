@@ -56,6 +56,10 @@ pub struct Policies {
     /// Applied per normalised address to requests that send email (resend,
     /// forgot), so one inbox cannot be flooded. Always fails closed.
     pub auth_email: Policy,
+    /// Applied per user to redeeming course join codes, so codes cannot be
+    /// guessed. Not per IP: a whole class may join from one campus address.
+    /// Always fails closed.
+    pub course_join: Policy,
 }
 
 impl Policies {
@@ -73,6 +77,7 @@ impl Policies {
                 FailureMode::Closed,
             ),
             auth_email: Policy::new("auth_email", &settings.auth_email, FailureMode::Closed),
+            course_join: Policy::new("course_join", &settings.course_join, FailureMode::Closed),
         }
     }
 }

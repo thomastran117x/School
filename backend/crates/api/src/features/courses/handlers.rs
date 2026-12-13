@@ -15,16 +15,21 @@ use super::{
     CourseRole, CourseStatus,
     access::{CourseAccess, audit},
     dto::{
-        CourseResponse, CreateCourseRequest, MyCourseResponse, MyCoursesQuery, UpdateCourseRequest,
+        CourseResponse, CreateCourseRequest, CreateJoinCodeRequest, JoinCodeEnvelope,
+        JoinCodeResponse, JoinCourseRequest, JoinCourseResponse, MyCourseResponse, MyCoursesQuery,
+        UpdateCourseRequest,
     },
+    models::now_utc,
     page::{PageRequest, PageResponse},
-    store::MyCoursesFilter,
+    service::CourseError,
+    store::{MembershipError, MyCoursesFilter},
 };
 use crate::{
     error::AppError,
     extract::{ValidatedJson, ValidatedQuery},
     features::auth::{guard::ActiveAccount, identity::Role},
     state::AppState,
+    telemetry::AUDIT_TARGET,
 };
 
 /// `GET /api/courses/mine`: the courses the caller teaches or takes.
@@ -153,6 +158,101 @@ async fn change_status(
     Ok(no_store(shape(access, course, owner)))
 }
 
+/// `GET /api/courses/{course_id}/join-code`: the live join code, for managers.
+///
+/// `{"join_code": null}` when joining is disabled.
+pub(super) async fn join_code(
+    State(state): State<AppState>,
+    access: CourseAccess,
+) -> Result<Response, AppError> {
+    access.require_manager()?;
+    let live = state.courses.join_code(access.course().id).await?;
+    Ok(no_store(JoinCodeEnvelope {
+        join_code: live.as_ref().map(JoinCodeResponse::current),
+    }))
+}
+
+/// `POST /api/courses/{course_id}/join-code`: creates or replaces the join code.
+///
+/// The previous code stops working at once. Returns `201` with the new code;
+/// `409 course_not_published`, `409 course_archived`, or `422` for a bad expiry.
+pub(super) async fn create_join_code(
+    State(state): State<AppState>,
+    access: CourseAccess,
+    ValidatedJson(request): ValidatedJson<CreateJoinCodeRequest>,
+) -> Result<Response, AppError> {
+    access.require_manager()?;
+    access.require_writable()?;
+    let expires_at = request.expiry(now_utc())?;
+    let (course, actor) = (access.course().id, access.account().id);
+    let live = state
+        .courses
+        .issue_join_code(course, actor, expires_at)
+        .await?;
+    audit("join_code_created", actor, course);
+    let mut response = no_store(JoinCodeEnvelope {
+        join_code: Some(JoinCodeResponse::current(&live)),
+    });
+    *response.status_mut() = StatusCode::CREATED;
+    Ok(response)
+}
+
+/// `DELETE /api/courses/{course_id}/join-code`: disables joining.
+///
+/// `204`, also when there is no code. Existing members stay.
+pub(super) async fn disable_join_code(
+    State(state): State<AppState>,
+    access: CourseAccess,
+) -> Result<Response, AppError> {
+    access.require_manager()?;
+    let course = access.course().id;
+    state.courses.disable_join_code(course).await?;
+    audit("join_code_disabled", access.account().id, course);
+    let mut response = StatusCode::NO_CONTENT.into_response();
+    response
+        .headers_mut()
+        .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    Ok(response)
+}
+
+/// `POST /api/courses/join`: joins the course a code opens, as a student.
+///
+/// `201` with `Location` for a new member, `200` when the caller already was one.
+/// Every unusable code is the same `404 invalid_join_code`. Attempts are limited
+/// per user, whether or not they succeed, and the limit fails closed.
+pub(super) async fn join(
+    State(state): State<AppState>,
+    caller: ActiveAccount,
+    ValidatedJson(request): ValidatedJson<JoinCourseRequest>,
+) -> Result<Response, AppError> {
+    let user = caller.account().id;
+    let limiter = &state.rate_limiter;
+    limiter
+        .enforce_account(&limiter.policies().course_join, &user.to_string())
+        .await?;
+    let redemption = state
+        .courses
+        .redeem_join_code(&request.code, user)
+        .await
+        .inspect_err(|error| {
+            if *error == CourseError::Refused(MembershipError::InvalidJoinCode) {
+                tracing::info!(target: AUDIT_TARGET, event = "join_code_rejected", actor_id = %user);
+            }
+        })?;
+    let joined = redemption.joined;
+    let location = HeaderValue::from_str(&format!("/api/courses/{}", redemption.course_id))
+        .map_err(|_| AppError::internal("course location is not a valid header"))?;
+    if joined {
+        audit("course_joined", user, redemption.course_id);
+    }
+    let mut response = no_store(JoinCourseResponse::from(redemption));
+    if joined {
+        *response.status_mut() = StatusCode::CREATED;
+        response.headers_mut().insert(header::LOCATION, location);
+    }
+    Ok(response)
+}
+
 /// Reads the display name of the course's owner.
 async fn owner_name(state: &AppState, access: &CourseAccess) -> Result<String, AppError> {
     let owner = access.course().owner_user_id;
@@ -193,6 +293,7 @@ mod tests {
     use super::*;
     use crate::{
         app,
+        config::RateLimitSettings,
         features::{
             auth::{
                 identity::AccountStatus,
@@ -202,6 +303,7 @@ mod tests {
             courses::service::tests::FakeCourses,
             users::service::DefaultUserService,
         },
+        middleware::rate_limit::limiter::tests::offline_limiter,
         state::test_support,
     };
 
@@ -543,6 +645,151 @@ mod tests {
         let (status, body) = post(&f, &path, f.teacher, None).await;
         assert_eq!(status, StatusCode::OK, "an archived course can be restored");
         assert!(body["archived_at"].is_null());
+    }
+
+    #[tokio::test]
+    async fn managers_create_read_replace_and_disable_the_join_code() {
+        let f = fixture().await;
+        let id = f.courses.insert(f.teacher, CourseStatus::Published);
+        let path = format!("/api/courses/{id}/join-code");
+
+        let (status, body) = get(&f, &path, f.teacher).await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(body["join_code"].is_null());
+
+        let (status, first) = post(&f, &path, f.teacher, Some(json!({}))).await;
+        assert_eq!(status, StatusCode::CREATED);
+        assert_eq!(first["join_code"]["state"], "active");
+        assert!(first["join_code"]["expires_at"].is_string(), "30 days");
+        let code = first["join_code"]["code"].as_str().unwrap().to_owned();
+        assert_eq!(code.len(), 14);
+        let (_, read) = get(&f, &path, f.teacher).await;
+        assert_eq!(read["join_code"]["code"], code);
+
+        let (_, second) = post(&f, &path, f.admin, Some(json!({"expires_at": null}))).await;
+        assert_ne!(second["join_code"]["code"], code);
+        assert!(second["join_code"]["expires_at"].is_null());
+
+        for _ in 0..2 {
+            let (status, _) = call(&f, Method::DELETE, &path, Some(f.teacher), None).await;
+            assert_eq!(status, StatusCode::NO_CONTENT);
+        }
+        let (_, body) = get(&f, &path, f.teacher).await;
+        assert!(body["join_code"].is_null());
+    }
+
+    #[tokio::test]
+    async fn join_codes_are_hidden_from_everyone_but_managers() {
+        let f = fixture().await;
+        let id = f.courses.insert(f.teacher, CourseStatus::Published);
+        f.courses.enrol(id, f.learner, CourseRole::Student);
+        let path = format!("/api/courses/{id}/join-code");
+        post(&f, &path, f.teacher, Some(json!({}))).await;
+        for (user, expected) in [
+            (f.learner, StatusCode::FORBIDDEN),
+            (f.outsider, StatusCode::NOT_FOUND),
+        ] {
+            for (method, body) in [
+                (Method::GET, None),
+                (Method::POST, Some(json!({}))),
+                (Method::DELETE, None),
+            ] {
+                let (status, body) = call(&f, method, &path, Some(user), body).await;
+                assert_eq!(status, expected);
+                assert!(body.get("join_code").is_none());
+            }
+        }
+        assert_eq!(f.courses.codes.lock().unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn join_codes_need_a_published_course_and_a_sensible_expiry() {
+        let f = fixture().await;
+        for (status, code) in [
+            (CourseStatus::Draft, "course_not_published"),
+            (CourseStatus::Archived, "course_archived"),
+        ] {
+            let id = f.courses.insert(f.teacher, status);
+            let path = format!("/api/courses/{id}/join-code");
+            let (status, body) = post(&f, &path, f.teacher, Some(json!({}))).await;
+            assert_eq!(status, StatusCode::CONFLICT);
+            assert_eq!(body["error"]["code"], code);
+        }
+        let id = f.courses.insert(f.teacher, CourseStatus::Published);
+        let path = format!("/api/courses/{id}/join-code");
+        for expires_at in ["2020-01-01T00:00:00Z", "2999-01-01T00:00:00Z", "tomorrow"] {
+            let body = json!({"expires_at": expires_at});
+            let (status, body) = post(&f, &path, f.teacher, Some(body)).await;
+            assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{expires_at}");
+            assert_eq!(body["error"]["fields"][0]["field"], "expires_at");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_valid_code_enrols_a_student_once() {
+        let f = fixture().await;
+        let id = f.courses.insert(f.teacher, CourseStatus::Published);
+        let path = format!("/api/courses/{id}/join-code");
+        let (_, body) = post(&f, &path, f.teacher, Some(json!({}))).await;
+        let code = body["join_code"]["code"].as_str().unwrap().to_lowercase();
+
+        for (status, already_member) in [(StatusCode::CREATED, false), (StatusCode::OK, true)] {
+            let body = json!({"code": code.replace('-', " ")});
+            let (actual, body) = post(&f, "/api/courses/join", f.learner, Some(body)).await;
+            assert_eq!(actual, status);
+            assert_eq!(body["course_id"], id.to_string());
+            assert_eq!(body["role"], "STUDENT");
+            assert_eq!(body["already_member"], already_member);
+        }
+        // Redeeming their own code does not demote an instructor.
+        let (status, body) = post(
+            &f,
+            "/api/courses/join",
+            f.teacher,
+            Some(json!({"code": code})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body["role"], "INSTRUCTOR");
+    }
+
+    #[tokio::test]
+    async fn unusable_codes_share_one_answer_and_need_a_signed_in_user() {
+        let f = fixture().await;
+        for code in ["0000-0000-0000", "short", "not a code at all"] {
+            let body = json!({"code": code});
+            let (status, body) = post(&f, "/api/courses/join", f.learner, Some(body)).await;
+            assert_eq!(status, StatusCode::NOT_FOUND);
+            assert_eq!(body["error"]["code"], "invalid_join_code");
+        }
+        for body in [
+            json!({"code": ""}),
+            json!({"code": "x".repeat(65)}),
+            json!({"code": "0000-0000-0000", "role": "INSTRUCTOR"}),
+            json!({"code": "0000-0000-0000", "user_id": f.teacher}),
+        ] {
+            let (status, _) = post(&f, "/api/courses/join", f.learner, Some(body)).await;
+            assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+        }
+        let body = Some(json!({"code": "0000-0000-0000"}));
+        let (status, _) = call(&f, Method::POST, "/api/courses/join", None, body).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+    }
+
+    #[tokio::test]
+    async fn joining_fails_closed_when_the_rate_limiter_is_down() {
+        let mut f = fixture().await;
+        let id = f.courses.insert(f.teacher, CourseStatus::Published);
+        let path = format!("/api/courses/{id}/join-code");
+        let (_, body) = post(&f, &path, f.teacher, Some(json!({}))).await;
+        let code = body["join_code"]["code"].clone();
+        f.state.rate_limiter = offline_limiter(&RateLimitSettings::default()).await.0;
+
+        let body = json!({"code": code});
+        let (status, body) = post(&f, "/api/courses/join", f.learner, Some(body)).await;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(body["error"]["code"], "rate_limit_unavailable");
+        assert_eq!(f.courses.roles.lock().unwrap().len(), 1, "nobody joined");
     }
 
     #[tokio::test]

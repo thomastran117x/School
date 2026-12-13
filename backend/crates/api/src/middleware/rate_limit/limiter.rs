@@ -18,6 +18,7 @@ use super::{
 };
 use crate::{
     config::RateLimitSettings,
+    error::AppError,
     infrastructure::{Cache, Key, KeyNamespace, RedisClient, RedisError},
     metrics::Metrics,
 };
@@ -97,6 +98,23 @@ impl RateLimiter {
     /// trimmed and lower-cased so case variants share one bucket.
     pub async fn check_account(&self, policy: &Policy, account: &str) -> Decision {
         self.check(policy, &account.trim().to_lowercase()).await
+    }
+
+    /// Checks a per-account policy and turns a refusal into its HTTP error.
+    ///
+    /// # Errors
+    ///
+    /// [`AppError::TooManyRequests`] over the limit, and
+    /// [`AppError::ServiceUnavailable`] when a fail-closed policy cannot be
+    /// evaluated.
+    pub async fn enforce_account(&self, policy: &Policy, account: &str) -> Result<(), AppError> {
+        match self.check_account(policy, account).await {
+            Decision::Allowed => Ok(()),
+            Decision::Limited { retry_after } => Err(AppError::TooManyRequests { retry_after }),
+            Decision::Unavailable { retry_after } => {
+                Err(AppError::ServiceUnavailable { retry_after })
+            }
+        }
     }
 
     /// Consumes one token for `subject` under `policy`.

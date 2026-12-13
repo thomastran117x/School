@@ -6,6 +6,7 @@ rust-version.workspace = true
 license.workspace = true
 
 [dependencies]
+aes-gcm.workspace = true
 anyhow.workspace = true
 argon2.workspace = true
 async-trait.workspace = true
@@ -14,6 +15,7 @@ base64.workspace = true
 cookie.workspace = true
 dotenvy.workspace = true
 ed25519-dalek.workspace = true
+hmac.workspace = true
 jsonwebtoken.workspace = true
 lettre.workspace = true
 metrics.workspace = true

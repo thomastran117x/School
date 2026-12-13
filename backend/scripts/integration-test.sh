@@ -32,6 +32,9 @@ export METRICS_BEARER_TOKEN="integration-test-token"
 export JWT_SIGNING_KEY_ID="integration-test"
 JWT_SIGNING_KEY="$(openssl genpkey -algorithm ed25519 -outform DER | base64 | tr -d '\n\r')"
 export JWT_SIGNING_KEY
+# The published development join-code key is refused in production mode too.
+COURSE_JOIN_CODE_KEY="$(openssl rand -base64 32 | tr -d '\n\r')"
+export COURSE_JOIN_CODE_KEY
 export RUST_LOG="backend_api=info"
 # The auth flow below signs in several times; keep its own calls under the limits.
 export RATE_LIMIT_AUTH_IP_CAPACITY="60"

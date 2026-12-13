@@ -54,18 +54,23 @@ expect_rejected() {
     fi
 }
 
-DOMAIN_TABLES="'users', 'local_credentials', 'external_identities', 'courses', 'course_memberships', 'account_role_changes'"
+DOMAIN_TABLES="'users', 'local_credentials', 'external_identities', 'courses', 'course_memberships', 'account_role_changes', 'course_join_codes'"
 
 assert_schema_contract() {
     assert_scalar \
         "the number of domain tables" \
-        "6" \
+        "7" \
         "SELECT COUNT(*) FROM information_schema.tables WHERE table_schema = DATABASE() AND table_name IN (${DOMAIN_TABLES});"
 
     assert_scalar \
         "binary UUID columns" \
-        "11" \
-        "SELECT COUNT(*) FROM information_schema.columns WHERE table_schema = DATABASE() AND data_type = 'binary' AND character_maximum_length = 16 AND CONCAT(table_name, '.', column_name) IN ('users.id', 'local_credentials.user_id', 'external_identities.id', 'external_identities.user_id', 'courses.id', 'courses.owner_user_id', 'course_memberships.course_id', 'course_memberships.user_id', 'account_role_changes.id', 'account_role_changes.user_id', 'account_role_changes.actor_user_id');"
+        "13" \
+        "SELECT COUNT(*) FROM information_schema.columns WHERE table_schema = DATABASE() AND data_type = 'binary' AND character_maximum_length = 16 AND CONCAT(table_name, '.', column_name) IN ('users.id', 'local_credentials.user_id', 'external_identities.id', 'external_identities.user_id', 'courses.id', 'courses.owner_user_id', 'course_memberships.course_id', 'course_memberships.user_id', 'account_role_changes.id', 'account_role_changes.user_id', 'account_role_changes.actor_user_id', 'course_join_codes.course_id', 'course_join_codes.created_by_user_id');"
+
+    assert_scalar \
+        "join code columns (no clear-text code)" \
+        "ciphertext,code_digest,course_id,created_at,created_by_user_id,expires_at,nonce" \
+        "SELECT GROUP_CONCAT(column_name ORDER BY column_name) FROM information_schema.columns WHERE table_schema = DATABASE() AND table_name = 'course_join_codes';"
 
     assert_scalar \
         "password hash columns (only in local_credentials)" \
@@ -84,8 +89,8 @@ assert_schema_contract() {
 
     assert_scalar \
         "audit-preserving foreign keys" \
-        "5" \
-        "SELECT COUNT(*) FROM information_schema.referential_constraints WHERE constraint_schema = DATABASE() AND constraint_name IN ('fk_courses_owner', 'fk_course_memberships_course', 'fk_course_memberships_user', 'fk_account_role_changes_user', 'fk_account_role_changes_actor') AND update_rule = 'RESTRICT' AND delete_rule = 'RESTRICT';"
+        "7" \
+        "SELECT COUNT(*) FROM information_schema.referential_constraints WHERE constraint_schema = DATABASE() AND constraint_name IN ('fk_courses_owner', 'fk_course_memberships_course', 'fk_course_memberships_user', 'fk_account_role_changes_user', 'fk_account_role_changes_actor', 'fk_course_join_codes_course', 'fk_course_join_codes_creator') AND update_rule = 'RESTRICT' AND delete_rule = 'RESTRICT';"
 
     assert_scalar \
         "auth-only cascading foreign keys" \
@@ -94,7 +99,7 @@ assert_schema_contract() {
 
     assert_scalar \
         "all foreign keys" \
-        "7" \
+        "9" \
         "SELECT COUNT(*) FROM information_schema.referential_constraints WHERE constraint_schema = DATABASE();"
 
     assert_scalar \
@@ -104,8 +109,8 @@ assert_schema_contract() {
 
     assert_scalar \
         "domain uniqueness constraints" \
-        "4" \
-        "SELECT COUNT(*) FROM information_schema.table_constraints WHERE constraint_schema = DATABASE() AND constraint_type = 'UNIQUE' AND constraint_name IN ('uq_users_normalized_email', 'uq_external_identities_provider_subject', 'uq_external_identities_user_provider', 'uq_courses_owner_code_term');"
+        "5" \
+        "SELECT COUNT(*) FROM information_schema.table_constraints WHERE constraint_schema = DATABASE() AND constraint_type = 'UNIQUE' AND constraint_name IN ('uq_users_normalized_email', 'uq_external_identities_provider_subject', 'uq_external_identities_user_provider', 'uq_courses_owner_code_term', 'uq_course_join_codes_digest');"
 
     assert_scalar \
         "query indexes" \
@@ -460,6 +465,21 @@ assert_data_contract() {
         "changing a referenced course id" \
         "UPDATE courses SET id = UNHEX('00000000000070008000000000000098') WHERE id = UNHEX('00000000000070008000000000000066');"
 
+    # Join codes: one per course, and one course per code.
+    mysql_query "
+        INSERT INTO course_join_codes (course_id, code_digest, nonce, ciphertext, created_by_user_id)
+        VALUES (UNHEX('00000000000070008000000000000021'), REPEAT('a', 32), REPEAT('n', 12), REPEAT('c', 28), UNHEX('00000000000070008000000000000002'));
+    "
+    expect_rejected \
+        "a second join code for one course" \
+        "INSERT INTO course_join_codes (course_id, code_digest, nonce, ciphertext, created_by_user_id) VALUES (UNHEX('00000000000070008000000000000021'), REPEAT('b', 32), REPEAT('n', 12), REPEAT('c', 28), UNHEX('00000000000070008000000000000002'));"
+    expect_rejected \
+        "one join code for two courses" \
+        "INSERT INTO course_join_codes (course_id, code_digest, nonce, ciphertext, created_by_user_id) VALUES (UNHEX('00000000000070008000000000000062'), REPEAT('a', 32), REPEAT('n', 12), REPEAT('c', 28), UNHEX('00000000000070008000000000000002'));"
+    expect_rejected \
+        "a join code for an unknown course" \
+        "INSERT INTO course_join_codes (course_id, code_digest, nonce, ciphertext, created_by_user_id) VALUES (UNHEX('00000000000070008000000000000099'), REPEAT('b', 32), REPEAT('n', 12), REPEAT('c', 28), UNHEX('00000000000070008000000000000002'));"
+
     # Deletion and foreign-key integrity.
     expect_rejected \
         "hard deletion of a referenced student" \
@@ -526,7 +546,7 @@ assert_data_contract
 
 echo "Rolling back the instructor role demotes instructors instead of failing."
 mysql_query "UPDATE users SET role = 'INSTRUCTOR' WHERE id = UNHEX('00000000000070008000000000000001');"
-INSTRUCTOR_MIGRATION_STEPS=2
+INSTRUCTOR_MIGRATION_STEPS=3
 cargo run --locked -p migration -- down --num "${INSTRUCTOR_MIGRATION_STEPS}"
 assert_scalar \
     "the role of an instructor after rolling back" \
