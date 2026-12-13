@@ -59,6 +59,7 @@ pub fn router_with(state: AppState, http: &HttpSettings) -> Router {
         .nest("/api/auth", auth)
         .nest("/api/users", features::users::router())
         .nest("/api/admin/users", features::users::admin::router())
+        .nest("/api/courses", features::courses::router())
         .fallback(error_pages::not_found)
         .with_state(state)
         .layer(RequestBodyLimitLayer::new(http.max_body_bytes))

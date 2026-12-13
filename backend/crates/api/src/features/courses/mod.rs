@@ -34,19 +34,30 @@
 //!
 //! Courses are learning courses, not application-only offerings: there is no
 //! deadline or seat capacity (see "Course schema" in `backend/README.md`).
+//!
+//! # Routes
+//!
+//! Mounted below `/api/courses`:
+//!
+//! - `GET /mine` lists the courses the caller teaches or takes (COURSE-BE-02).
+//! - `GET /{course_id}` returns one course the caller may see (COURSE-BE-02).
 
-// The guard's first production routes are the course read APIs (#12).
+// `require_member` and `require_student` wait for the content and submission
+// features; the manager predicates are used by the mutation APIs (#14).
 #[allow(dead_code)]
 pub(crate) mod access;
 // The cache is the contract for the catalogue read service and has no callers yet.
 #[allow(dead_code, unused_imports)]
 pub(crate) mod cache;
+mod dto;
 #[allow(dead_code, unused_imports)]
 pub(crate) mod entities;
+mod handlers;
 #[allow(dead_code, unused_imports)]
 mod membership;
 #[allow(dead_code, unused_imports)]
 mod models;
+pub(crate) mod page;
 pub(crate) mod service;
 // Most store operations get their callers with the mutation and membership APIs.
 #[allow(dead_code)]
@@ -59,3 +70,14 @@ pub(crate) use models::{
     CourseModelError, CourseStatus, MAX_CODE_CHARS, MAX_DESCRIPTION_CHARS, MAX_TERM_CHARS,
     MAX_TITLE_CHARS, NewCourse, transition_status,
 };
+
+use axum::{Router, routing::get};
+
+use crate::state::AppState;
+
+/// Builds the course router mounted below `/api/courses`.
+pub(crate) fn router() -> Router<AppState> {
+    Router::new()
+        .route("/mine", get(handlers::my_courses))
+        .route("/{course_id}", get(handlers::course))
+}

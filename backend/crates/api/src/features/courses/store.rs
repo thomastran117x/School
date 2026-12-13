@@ -26,18 +26,21 @@
 use sea_orm::{
     ActiveModelTrait,
     ActiveValue::Set,
-    ConnectionTrait, DatabaseTransaction, DbErr, EntityTrait, IntoActiveModel, JoinType,
-    QuerySelect, RelationTrait, SqlErr, TransactionTrait,
-    prelude::{Expr, Uuid},
+    ColumnTrait, Condition, ConnectionTrait, DatabaseTransaction, DbErr, EntityTrait,
+    FromQueryResult, IntoActiveModel, JoinType, QueryFilter, QueryOrder, QuerySelect,
+    RelationTrait, SqlErr, TransactionTrait,
+    prelude::{DateTime, Expr, Uuid},
     sea_query::IntoCondition,
 };
 use thiserror::Error;
 
 use super::{
-    NewCourse,
+    CourseStatus, NewCourse,
     entities::{course, course_membership},
     membership::{CourseRole, NewCourseMembership},
+    page::{Cursor, Page, PageRequest},
 };
+use crate::features::auth::identity::entities::user;
 
 /// Outer `DbErr` for infrastructure failures, inner [`MembershipError`] for
 /// expected domain outcomes.
@@ -212,6 +215,123 @@ where
         .map(|(course, membership)| (course, membership.map(|membership| membership.role))))
 }
 
+/// Optional filters of a My Courses listing.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct MyCoursesFilter {
+    /// Only courses in which the user holds this role.
+    pub role: Option<CourseRole>,
+    /// Only courses in this state.
+    pub status: Option<CourseStatus>,
+}
+
+/// One row of a My Courses listing. The description is left out on purpose, so a
+/// page stays small.
+#[derive(Clone, Debug, PartialEq, Eq, FromQueryResult)]
+pub struct MyCourse {
+    /// Course id.
+    pub id: Uuid,
+    /// Display title.
+    pub title: String,
+    /// Optional catalogue code.
+    pub code: Option<String>,
+    /// Optional academic term.
+    pub term: Option<String>,
+    /// Lifecycle state.
+    pub status: CourseStatus,
+    /// The user's role in the course.
+    pub role: CourseRole,
+    /// When the membership was created (UTC).
+    pub joined_at: DateTime,
+}
+
+/// Lists the courses `user_id` is a member of, most recently joined first.
+///
+/// Ordered by `(membership.created_at, course_id)` descending, which is unique per
+/// user and therefore stable. A draft is returned only to its instructors.
+///
+/// # Errors
+///
+/// Returns the `DbErr` when the query fails.
+pub async fn my_courses<C>(
+    db: &C,
+    user_id: Uuid,
+    filter: MyCoursesFilter,
+    page: PageRequest,
+) -> Result<Page<MyCourse>, DbErr>
+where
+    C: ConnectionTrait,
+{
+    use course_membership::Column as Membership;
+    let mut query = course_membership::Entity::find()
+        .select_only()
+        .columns([
+            course::Column::Id,
+            course::Column::Title,
+            course::Column::Code,
+            course::Column::Term,
+            course::Column::Status,
+        ])
+        .column(Membership::Role)
+        .column_as(Membership::CreatedAt, "joined_at")
+        .join(
+            JoinType::InnerJoin,
+            course_membership::Relation::Course.def(),
+        )
+        .filter(Membership::UserId.eq(user_id))
+        .filter(
+            Condition::any()
+                .add(Membership::Role.eq(CourseRole::Instructor))
+                .add(course::Column::Status.ne(CourseStatus::Draft)),
+        );
+    if let Some(role) = filter.role {
+        query = query.filter(Membership::Role.eq(role));
+    }
+    if let Some(status) = filter.status {
+        query = query.filter(course::Column::Status.eq(status));
+    }
+    if let Some(after) = page.after {
+        query = query.filter(
+            Condition::any()
+                .add(Membership::CreatedAt.lt(after.at))
+                .add(
+                    Condition::all()
+                        .add(Membership::CreatedAt.eq(after.at))
+                        .add(Membership::CourseId.lt(after.id)),
+                ),
+        );
+    }
+    let rows = query
+        .order_by_desc(Membership::CreatedAt)
+        .order_by_desc(Membership::CourseId)
+        .limit(page.fetch())
+        .into_model::<MyCourse>()
+        .all(db)
+        .await?;
+    Ok(page.finish(rows, |row| Cursor {
+        group: 0,
+        at: row.joined_at,
+        id: row.id,
+    }))
+}
+
+/// Reads a user's display name, including that of a deleted tombstone.
+///
+/// # Errors
+///
+/// Returns the `DbErr` when the query fails or the user does not exist.
+pub async fn display_name<C>(db: &C, user_id: Uuid) -> Result<String, DbErr>
+where
+    C: ConnectionTrait,
+{
+    user::Entity::find_by_id(user_id)
+        .select_only()
+        .column(user::Column::DisplayName)
+        .into_tuple()
+        .one(db)
+        .await?
+        .ok_or_else(|| DbErr::RecordNotFound("course owner".to_owned()))
+}
+
 /// Returns the user's role in the course, or `None` when they are not a member.
 ///
 /// This is the membership-authorization lookup: a primary-key point read.
@@ -357,7 +477,7 @@ mod tests {
     mod integration {
         use std::{env, time::Duration};
 
-        use sea_orm::{ColumnTrait, DatabaseConnection, PaginatorTrait, QueryFilter};
+        use sea_orm::{DatabaseConnection, PaginatorTrait};
 
         use super::super::*;
         use crate::{
@@ -609,6 +729,142 @@ mod tests {
                 .await,
                 None
             );
+        }
+
+        /// Moves a course straight to `status`, keeping the lifecycle checks valid.
+        async fn set_status(client: &DatabaseClient, course: course::Model, status: CourseStatus) {
+            let now = course.created_at;
+            let update = crate::features::courses::transition_status(&course, status, now)
+                .expect("a draft may move to any other state");
+            run(client, |db| {
+                Box::pin(async move { update.update(db).await.map(|_| ()) })
+            })
+            .await;
+        }
+
+        async fn list(
+            client: &DatabaseClient,
+            user: Uuid,
+            filter: MyCoursesFilter,
+            page: PageRequest,
+        ) -> Page<MyCourse> {
+            run(client, move |db| {
+                Box::pin(my_courses(db, user, filter, page))
+            })
+            .await
+        }
+
+        #[tokio::test(flavor = "multi_thread")]
+        #[ignore = "requires the integration-test MySQL service"]
+        async fn my_courses_are_scoped_filtered_and_hide_drafts_from_students() {
+            let client = client().await;
+            let teacher = new_user(&client).await;
+            let learner = new_user(&client).await;
+            let stranger = new_user(&client).await;
+            let mut ids = Vec::new();
+            for status in [
+                CourseStatus::Draft,
+                CourseStatus::Published,
+                CourseStatus::Archived,
+            ] {
+                let course = new_course(&client, teacher).await;
+                let id = course.id;
+                if status != CourseStatus::Draft {
+                    set_status(&client, course, status).await;
+                }
+                run(&client, move |db| {
+                    Box::pin(add_member(db, id, learner, CourseRole::Student))
+                })
+                .await
+                .expect("student should be added");
+                ids.push(id);
+            }
+            let [draft, published, archived] = ids[..] else {
+                panic!("three courses were created");
+            };
+            // The learner also teaches a draft of their own.
+            let own = new_course(&client, learner).await.id;
+
+            let all = PageRequest::new(None, None).unwrap();
+            let none = MyCoursesFilter::default();
+            let role = |role| MyCoursesFilter {
+                role: Some(role),
+                status: None,
+            };
+            let status = |status| MyCoursesFilter {
+                role: None,
+                status: Some(status),
+            };
+            for (user, filter, expected) in [
+                (teacher, none, vec![archived, published, draft]),
+                (learner, none, vec![own, archived, published]),
+                (learner, role(CourseRole::Instructor), vec![own]),
+                (
+                    learner,
+                    role(CourseRole::Student),
+                    vec![archived, published],
+                ),
+                (learner, status(CourseStatus::Draft), vec![own]),
+                (teacher, status(CourseStatus::Archived), vec![archived]),
+                (stranger, none, vec![]),
+            ] {
+                let page = list(&client, user, filter, all).await;
+                let found: Vec<_> = page.items.iter().map(|course| course.id).collect();
+                assert_eq!(found, expected, "{filter:?}");
+                assert_eq!(page.next, None);
+            }
+        }
+
+        #[tokio::test(flavor = "multi_thread")]
+        #[ignore = "requires the integration-test MySQL service"]
+        async fn my_courses_page_without_gaps_or_repeats_when_join_times_tie() {
+            let client = client().await;
+            let user = new_user(&client).await;
+            let mut expected = Vec::new();
+            for _ in 0..5 {
+                expected.push(new_course(&client, user).await.id);
+            }
+            // Identical join times leave only the id to order by.
+            let time = DateTime::default();
+            run(&client, move |db| {
+                Box::pin(
+                    course_membership::Entity::update_many()
+                        .col_expr(course_membership::Column::CreatedAt, Expr::value(time))
+                        .filter(course_membership::Column::UserId.eq(user))
+                        .exec(db),
+                )
+            })
+            .await;
+            expected.sort();
+            expected.reverse();
+
+            let mut found = Vec::new();
+            let mut cursor = None;
+            let mut pages = 0;
+            loop {
+                let page = PageRequest {
+                    limit: 2,
+                    after: cursor,
+                };
+                let result = list(&client, user, MyCoursesFilter::default(), page).await;
+                found.extend(result.items.iter().map(|course| course.id));
+                pages += 1;
+                cursor = result.next;
+                if cursor.is_none() {
+                    break;
+                }
+            }
+            assert_eq!(found, expected);
+            assert_eq!(pages, 3);
+        }
+
+        #[tokio::test(flavor = "multi_thread")]
+        #[ignore = "requires the integration-test MySQL service"]
+        async fn owner_names_are_read_by_id() {
+            let client = client().await;
+            let owner = new_user(&client).await;
+            let name = run(&client, move |db| Box::pin(display_name(db, owner))).await;
+            assert_eq!(name, "Member");
         }
 
         #[tokio::test(flavor = "multi_thread")]

@@ -4,6 +4,7 @@
 //! the unit tests below pin them.
 
 use sea_orm::{ActiveValue::Set, entity::prelude::*};
+use serde::{Deserialize, Serialize};
 
 use super::entities::course_membership;
 
@@ -14,8 +15,9 @@ use super::entities::course_membership;
 /// course role is granted per course by a membership row: a globally `STUDENT`
 /// account may be the `INSTRUCTOR` of a course it owns, and an `ADMIN` account
 /// has no course role unless it is a member.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, EnumIter, DeriveActiveEnum)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, EnumIter, DeriveActiveEnum, Serialize, Deserialize)]
 #[sea_orm(rs_type = "String", db_type = "String(StringLen::N(16))")]
+#[serde(rename_all = "UPPERCASE")]
 pub enum CourseRole {
     /// Teaches and manages the course. Every course owner holds this role.
     #[sea_orm(string_value = "INSTRUCTOR")]

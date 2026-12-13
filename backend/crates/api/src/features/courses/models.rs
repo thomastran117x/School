@@ -4,6 +4,7 @@
 //! the unit tests below pin them.
 
 use sea_orm::{ActiveValue::Set, IntoActiveModel, entity::prelude::*};
+use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 use super::entities::course;
@@ -22,8 +23,9 @@ pub(crate) const MAX_DESCRIPTION_CHARS: usize = 10_000;
 /// Allowed moves are `DRAFT → PUBLISHED`, `DRAFT → ARCHIVED`,
 /// `PUBLISHED → ARCHIVED`, and `ARCHIVED → PUBLISHED` (restore). A published
 /// course never returns to `DRAFT`, so it cannot disappear from its members.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, EnumIter, DeriveActiveEnum)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, EnumIter, DeriveActiveEnum, Serialize, Deserialize)]
 #[sea_orm(rs_type = "String", db_type = "String(StringLen::N(16))")]
+#[serde(rename_all = "UPPERCASE")]
 pub enum CourseStatus {
     /// Being prepared by its owner; not visible to learners.
     #[sea_orm(string_value = "DRAFT")]
