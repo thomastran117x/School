@@ -1,7 +1,7 @@
 "use client";
 
 import Link from "next/link";
-import { useCallback, useEffect, useRef, useState, type ReactNode } from "react";
+import { useCallback, useEffect, useEffectEvent, useState, type ReactNode } from "react";
 
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
@@ -21,7 +21,13 @@ import {
 type Load =
   | { kind: "loading" }
   | { kind: "failed"; error: FormError }
-  | { kind: "ready"; teaching: Page<MyCourse>; enrolled: Page<MyCourse> };
+  | {
+      kind: "ready";
+      teaching: Page<MyCourse>;
+      enrolled: Page<MyCourse>;
+      /** Bumped by every load, so the sections restart from the fresh first page. */
+      generation: number;
+    };
 
 /** Whether a global role may create courses. A hint only: the API decides. */
 export function canCreateCourses(role: string | undefined): boolean {
@@ -38,27 +44,39 @@ export function MyCourses() {
   const authed = useAuthed();
   const [load, setLoad] = useState<Load>({ kind: "loading" });
   const [retrying, setRetrying] = useState(false);
-  const started = useRef(false);
   const canCreate = canCreateCourses(user?.role);
 
-  const fetchAll = useCallback(async () => {
-    try {
-      const [teaching, enrolled] = await Promise.all([
+  const fetchAll = useCallback(
+    () =>
+      Promise.all([
         authed((token) => listMyCourses(token, { role: "INSTRUCTOR" })),
         authed((token) => listMyCourses(token, { role: "STUDENT" })),
-      ]);
-      setLoad({ kind: "ready", teaching, enrolled });
-    } catch (error) {
-      if (error instanceof SessionEnded) return;
-      setLoad({ kind: "failed", error: loadFailure(error) });
-    }
-  }, [authed]);
+      ]).then(
+        ([teaching, enrolled]) =>
+          setLoad((current) => ({
+            kind: "ready",
+            teaching,
+            enrolled,
+            generation: current.kind === "ready" ? current.generation + 1 : 0,
+          })),
+        (error: unknown) => {
+          if (error instanceof SessionEnded) return;
+          setLoad({ kind: "failed", error: loadFailure(error) });
+        },
+      ),
+    [authed],
+  );
 
-  useEffect(() => {
-    if (started.current) return;
-    started.current = true;
+  // Runs on every visit: the router keeps this page mounted but hidden between
+  // visits and re-runs its effects when it is shown again, so a course joined or
+  // created meanwhile appears. Until the answer arrives, the last list stays.
+  // An effect event, so a renewed session (new callbacks) doesn't reload the list.
+  const onShow = useEffectEvent(() => {
     void fetchAll();
-  }, [fetchAll]);
+  });
+  useEffect(() => {
+    onShow();
+  }, []);
 
   async function retry() {
     setRetrying(true);
@@ -81,6 +99,7 @@ export function MyCourses() {
       <div className="flex flex-col gap-10">
         {showTeaching ? (
           <CourseSection
+            key={`teaching-${load.generation}`}
             title="Teaching"
             role="INSTRUCTOR"
             initial={load.teaching}
@@ -93,6 +112,7 @@ export function MyCourses() {
         ) : null}
         {showEnrolled ? (
           <CourseSection
+            key={`enrolled-${load.generation}`}
             title="Enrolled"
             role="STUDENT"
             initial={load.enrolled}

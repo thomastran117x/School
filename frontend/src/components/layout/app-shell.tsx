@@ -18,6 +18,7 @@ import { ErrorState, LoadingState } from "@/components/ui/states";
 import { LINK_CLASS, loadFailure, type FormError } from "@/lib/api/errors";
 import { useSession } from "@/lib/auth/session";
 import type { Role, SessionUser } from "@/lib/auth/types";
+import { navigation } from "@/lib/navigation";
 
 /** One entry of the main navigation. */
 export interface NavItem {
@@ -85,7 +86,9 @@ export function AppShell({ children }: { children: ReactNode }) {
     } catch {
       // The session is forgotten locally either way; the server ends it on expiry.
     }
-    router.replace("/login?reason=signed-out");
+    // A full page load: the router keeps visited pages (and their data) mounted
+    // but hidden, and none of that may outlive the session.
+    navigation.assign("/login?reason=signed-out");
   }
 
   if (status !== "authenticated" || !user) {

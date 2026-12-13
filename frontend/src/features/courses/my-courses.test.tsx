@@ -1,5 +1,6 @@
 import { render, screen, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
+import { Activity } from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { SessionProvider } from "@/lib/auth/session";
@@ -180,6 +181,36 @@ describe("My Courses", () => {
     failing = false;
     await user.click(screen.getByRole("button", { name: "Try again" }));
     expect(await screen.findByText("Course 1")).toBeInTheDocument();
+  });
+
+  it("reloads when the page is shown again, as after joining a course", async () => {
+    // The router hides visited pages with <Activity> instead of unmounting them.
+    let joined = false;
+    const api = mockApi({ "/api/auth/refresh": () => json(200, tokens("STUDENT")) });
+    const routed = api.fetchMock.getMockImplementation()!;
+    api.fetchMock.mockImplementation((input, init) => {
+      const url = new URL(String(input));
+      if (url.pathname !== "/api/courses/mine") return routed(input, init);
+      return json(
+        200,
+        page(joined && url.searchParams.get("role") === "STUDENT" ? [course("1", { title: "Algebra" })] : []),
+      );
+    });
+    const view = (mode: "visible" | "hidden") => (
+      <SessionProvider>
+        <Activity mode={mode}>
+          <MyCourses />
+        </Activity>
+      </SessionProvider>
+    );
+    const { rerender } = render(view("visible"));
+    expect(await screen.findByText("You haven't joined any courses yet.")).toBeInTheDocument();
+
+    rerender(view("hidden"));
+    joined = true;
+    rerender(view("visible"));
+
+    expect(await screen.findByRole("link", { name: "Algebra" })).toBeInTheDocument();
   });
 
   it("announces that the courses are loading", async () => {

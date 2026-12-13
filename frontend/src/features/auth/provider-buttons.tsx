@@ -8,17 +8,11 @@ import { FormErrorAlert, commonFailure, type FormError } from "@/lib/api/errors"
 import { startOAuth } from "@/lib/auth/api";
 import { PROVIDER_NAMES } from "@/lib/auth/providers";
 import type { OAuthProvider } from "@/lib/auth/types";
+import { navigation } from "@/lib/navigation";
 
 const MARKS: Record<OAuthProvider, () => JSX.Element> = {
   google: GoogleMark,
   microsoft: MicrosoftMark,
-};
-
-/** Sends the browser to `url`. A seam so tests can observe the navigation. */
-export const navigation = {
-  assign(url: string) {
-    window.location.assign(url);
-  },
 };
 
 /** Starts a plain sign-in and returns the provider's URL. */

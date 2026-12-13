@@ -30,7 +30,7 @@ import { PROVIDER_NAMES, enabledProviders } from "@/lib/auth/providers";
 import { useSession } from "@/lib/auth/session";
 import type { OAuthProvider } from "@/lib/auth/types";
 import { SessionEnded, useAuthed } from "@/lib/auth/use-authed";
-import { navigation } from "@/features/auth/provider-buttons";
+import { navigation } from "@/lib/navigation";
 import { ResendVerification } from "@/features/auth/resend-verification";
 
 import { ConfirmIdentity } from "./confirm-identity";

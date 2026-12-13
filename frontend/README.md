@@ -66,6 +66,8 @@ Every signed-in page sits in the `src/app/(app)/` route group, whose layout is t
 - **Navigation:** a top bar with My Courses (everyone), Administration (administrators), and an account menu with Account settings and Sign out. Below 768 px the navigation collapses into a "Menu" disclosure that closes on Escape and returns focus. The current section is marked with `aria-current="page"`.
 - **My Courses (`/courses`):** two sections from `GET /api/courses/mine`. **Teaching** (`role=INSTRUCTOR`) appears when there are taught courses or the account can create courses; **Enrolled** (`role=STUDENT`) appears unless the user only teaches. Each section pages with "Show more" over `next_cursor`. Rows show the title, code and term, plus a **Draft** or **Archived** badge. The list is fetched on every visit, so new memberships appear without a reload.
 
+**Visited pages stay mounted.** With `cacheComponents`, the router hides pages it leaves with React `<Activity>` instead of unmounting them, and re-runs their effects when they are shown again. Screens that show API data reload in an effect that runs on every showing (a `useEffectEvent`, so a renewed session doesn't trigger it), and sign-out is a full page load (`src/lib/navigation.ts`) so no page or data outlives the session.
+
 Course calls live in `src/lib/courses/api.ts`; authenticated calls go through `useAuthed()` (`src/lib/auth/use-authed.ts`), which refreshes once on a `401` and otherwise sends the user to `/login?reason=expired`.
 
 ### Account settings (`/account`)

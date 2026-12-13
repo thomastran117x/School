@@ -4,6 +4,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { SessionProvider, useSession } from "@/lib/auth/session";
 import type { Role, TokenResponse } from "@/lib/auth/types";
+import { navigation } from "@/lib/navigation";
 import { apiError, json, mockApi, noContent, type Handler } from "@/test/api-mock";
 
 import { AppShell, isActive, navItems } from "./app-shell";
@@ -157,7 +158,8 @@ describe("session", () => {
     expect(await screen.findByText("Private page")).toBeInTheDocument();
   });
 
-  it("signs out from the account menu", async () => {
+  it("signs out from the account menu with a full page load", async () => {
+    const assign = vi.spyOn(navigation, "assign").mockImplementation(() => {});
     const { api, user } = setup(() => json(200, tokens("STUDENT")), {
       "/api/auth/logout": () => noContent(),
     });
@@ -168,22 +170,19 @@ describe("session", () => {
 
     await user.click(within(panel).getByRole("button", { name: "Sign out" }));
 
-    await waitFor(() =>
-      expect(router.replace).toHaveBeenCalledWith("/login?reason=signed-out"),
-    );
+    await waitFor(() => expect(assign).toHaveBeenCalledWith("/login?reason=signed-out"));
     expect(api.callsTo("/api/auth/logout")).toHaveLength(1);
     expect(screen.queryByText("Private page")).not.toBeInTheDocument();
   });
 
   it("still leaves when the sign-out request fails", async () => {
+    const assign = vi.spyOn(navigation, "assign").mockImplementation(() => {});
     const { user } = setup(() => json(200, tokens("STUDENT")), {
       "/api/auth/logout": () => apiError(503, "service_unavailable"),
     });
     await user.click(await screen.findByRole("button", { name: /Ada Lovelace, account/ }));
     await user.click(screen.getAllByRole("button", { name: "Sign out" })[0]);
-    await waitFor(() =>
-      expect(router.replace).toHaveBeenCalledWith("/login?reason=signed-out"),
-    );
+    await waitFor(() => expect(assign).toHaveBeenCalledWith("/login?reason=signed-out"));
   });
 
   it("replaces the page when the session ends while it is open", async () => {
