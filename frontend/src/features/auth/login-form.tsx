@@ -9,11 +9,12 @@ import { Button } from "@/components/ui/button";
 import { PasswordField } from "@/components/ui/password-field";
 import { TextField } from "@/components/ui/text-field";
 import { ApiError } from "@/lib/api/client";
+import { FormErrorAlert, LINK_CLASS } from "@/lib/api/errors";
 import { enabledProviders } from "@/lib/auth/providers";
 import { useSession } from "@/lib/auth/session";
-import { roleHome } from "@/lib/auth/types";
+import { HOME_PATH } from "@/lib/auth/types";
 
-import { EMAIL_PATTERN, FormErrorAlert, LINK_CLASS } from "./form-errors";
+import { EMAIL_PATTERN } from "./field-rules";
 import { ProviderButtons } from "./provider-buttons";
 
 interface FieldErrors {
@@ -106,7 +107,7 @@ export function LoginForm() {
     let cancelled = false;
     restore()
       .then((user) => {
-        if (user && !cancelled) router.replace(roleHome(user.role));
+        if (user && !cancelled) router.replace(HOME_PATH);
       })
       .catch(() => {
         // Outage while resuming: stay on the form; signing in will report it.
@@ -133,8 +134,8 @@ export function LoginForm() {
     setPending(true);
     try {
       // Waits for the mount-time session check, so it cannot undo this login.
-      const user = await signInWithPassword(email.trim(), password);
-      router.replace(roleHome(user.role));
+      await signInWithPassword(email.trim(), password);
+      router.replace(HOME_PATH);
     } catch (error) {
       setFormError(describe(error));
       setPassword("");

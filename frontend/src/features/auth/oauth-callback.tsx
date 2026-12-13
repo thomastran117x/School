@@ -5,10 +5,9 @@ import { useRouter, useSearchParams } from "next/navigation";
 import { useEffect, useRef, useState } from "react";
 
 import { Alert } from "@/components/ui/alert";
+import { LINK_CLASS } from "@/lib/api/errors";
 import { useSession } from "@/lib/auth/session";
-import { roleHome } from "@/lib/auth/types";
-
-import { LINK_CLASS } from "./form-errors";
+import { HOME_PATH } from "@/lib/auth/types";
 
 /** Results that belong to the account settings page, which explains them. */
 const ACCOUNT_RESULTS = new Set([
@@ -100,7 +99,7 @@ export function OAuthCallback() {
     if (result !== "signed_in") return;
     restore()
       .then((user) => {
-        if (user) router.replace(roleHome(user.role));
+        if (user) router.replace(HOME_PATH);
         else setFailed(true);
       })
       .catch(() => setFailed(true));

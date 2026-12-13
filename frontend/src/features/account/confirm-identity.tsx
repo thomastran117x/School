@@ -6,13 +6,12 @@ import { Button } from "@/components/ui/button";
 import { PasswordField } from "@/components/ui/password-field";
 import { reauthenticate } from "@/lib/account/api";
 import { ApiError } from "@/lib/api/client";
+import { FormErrorAlert, commonFailure, type FormError } from "@/lib/api/errors";
 import { startOAuth } from "@/lib/auth/api";
 import { PROVIDER_NAMES } from "@/lib/auth/providers";
 import type { OAuthProvider } from "@/lib/auth/types";
-import { FormErrorAlert, commonFailure, type FormError } from "@/features/auth/form-errors";
+import { SessionEnded, useAuthed } from "@/lib/auth/use-authed";
 import { ProviderButtons } from "@/features/auth/provider-buttons";
-
-import { SessionEnded, useAuthed } from "./use-authed";
 
 /** Props for {@link ConfirmIdentity}. */
 export interface ConfirmIdentityProps {

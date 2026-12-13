@@ -31,7 +31,5 @@ export type OAuthProvider = "google" | "microsoft";
  */
 export type OAuthIntent = "signin" | "reauthenticate" | "link";
 
-/** Where each role lands after signing in. UI routing only; the API authorizes. */
-export function roleHome(role: Role): "/admin" | "/student" {
-  return role === "ADMIN" ? "/admin" : "/student";
-}
+/** Where every signed-in user lands: My Courses. UI routing only; the API authorizes. */
+export const HOME_PATH = "/courses";

@@ -89,10 +89,10 @@ describe("LoginForm", () => {
     expect(router.replace).not.toHaveBeenCalled();
   });
 
-  it("sends a resumed session to the role's home", async () => {
+  it("sends a resumed session to My Courses", async () => {
     handlers["/api/auth/refresh"] = () => json(200, tokens("ADMIN"));
     renderForm();
-    await waitFor(() => expect(router.replace).toHaveBeenCalledWith("/admin"));
+    await waitFor(() => expect(router.replace).toHaveBeenCalledWith("/courses"));
   });
 
   it("reports empty fields inline without calling the API", async () => {
@@ -145,7 +145,7 @@ describe("LoginForm", () => {
     await user.type(screen.getByLabelText("Password"), "correct horse battery");
     await user.click(screen.getByRole("button", { name: "Sign in" }));
 
-    await waitFor(() => expect(router.replace).toHaveBeenCalledWith("/student"));
+    await waitFor(() => expect(router.replace).toHaveBeenCalledWith("/courses"));
     const [, init] = callsTo("/api/auth/login")[0];
     expect(init?.credentials).toBe("include");
     expect(JSON.parse(String(init?.body))).toEqual({
@@ -160,7 +160,7 @@ describe("LoginForm", () => {
     await user.type(screen.getByLabelText("Email address"), "admin@example.com");
     await user.type(screen.getByLabelText("Password"), "correct horse battery");
     await user.click(screen.getByRole("button", { name: "Sign in" }));
-    await waitFor(() => expect(router.replace).toHaveBeenCalledWith("/admin"));
+    await waitFor(() => expect(router.replace).toHaveBeenCalledWith("/courses"));
   });
 
   it("sends one request when submitted repeatedly and shows progress", async () => {
@@ -184,7 +184,7 @@ describe("LoginForm", () => {
     expect(pending).toHaveAttribute("aria-busy", "true");
 
     release(await json(200, tokens("STUDENT")));
-    await waitFor(() => expect(router.replace).toHaveBeenCalledWith("/student"));
+    await waitFor(() => expect(router.replace).toHaveBeenCalledWith("/courses"));
   });
 
   it("waits for a slow session check before signing in", async () => {
@@ -201,7 +201,7 @@ describe("LoginForm", () => {
     expect(callsTo("/api/auth/login")).toHaveLength(0);
     releaseRefresh(await apiError(401, "unauthorized"));
 
-    await waitFor(() => expect(router.replace).toHaveBeenCalledWith("/student"));
+    await waitFor(() => expect(router.replace).toHaveBeenCalledWith("/courses"));
     expect(callsTo("/api/auth/login")).toHaveLength(1);
     expect(router.replace).toHaveBeenCalledTimes(1);
   });

@@ -5,9 +5,10 @@ import { useEffect, useRef, useState, type FormEvent } from "react";
 import { Alert } from "@/components/ui/alert";
 import { Button } from "@/components/ui/button";
 import { TextField } from "@/components/ui/text-field";
+import { FormErrorAlert, commonFailure, type FormError } from "@/lib/api/errors";
 import { resendVerification } from "@/lib/auth/api";
 
-import { FormErrorAlert, commonFailure, emailError, type FormError } from "./form-errors";
+import { emailError } from "./field-rules";
 
 /** Seconds before another link can be requested; matches the API's cooldown. */
 export const RESEND_COOLDOWN_SECONDS = 60;

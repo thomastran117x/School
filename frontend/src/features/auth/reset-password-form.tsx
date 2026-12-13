@@ -8,18 +8,16 @@ import { Alert } from "@/components/ui/alert";
 import { Button } from "@/components/ui/button";
 import { PasswordField } from "@/components/ui/password-field";
 import { ApiError } from "@/lib/api/client";
-import { resetPassword } from "@/lib/auth/api";
-
 import {
   FormErrorAlert,
   LINK_CLASS,
-  PASSWORD_MAX,
-  PASSWORD_MIN,
   apiFieldErrors,
   commonFailure,
-  newPasswordError,
   type FormError,
-} from "./form-errors";
+} from "@/lib/api/errors";
+import { resetPassword } from "@/lib/auth/api";
+
+import { PASSWORD_MAX, PASSWORD_MIN, newPasswordError } from "./field-rules";
 import { useFragmentToken } from "./use-fragment-token";
 
 interface FieldErrors {

@@ -18,22 +18,22 @@ import {
   type SignInMethods,
 } from "@/lib/account/api";
 import { ApiError } from "@/lib/api/client";
-import { startOAuth } from "@/lib/auth/api";
-import { PROVIDER_NAMES, enabledProviders } from "@/lib/auth/providers";
-import { useSession } from "@/lib/auth/session";
-import type { OAuthProvider } from "@/lib/auth/types";
 import {
   FormErrorAlert,
   LINK_CLASS,
   apiFieldErrors,
   commonFailure,
   type FormError,
-} from "@/features/auth/form-errors";
+} from "@/lib/api/errors";
+import { startOAuth } from "@/lib/auth/api";
+import { PROVIDER_NAMES, enabledProviders } from "@/lib/auth/providers";
+import { useSession } from "@/lib/auth/session";
+import type { OAuthProvider } from "@/lib/auth/types";
+import { SessionEnded, useAuthed } from "@/lib/auth/use-authed";
 import { navigation } from "@/features/auth/provider-buttons";
 import { ResendVerification } from "@/features/auth/resend-verification";
 
 import { ConfirmIdentity } from "./confirm-identity";
-import { SessionEnded, useAuthed } from "./use-authed";
 
 /** A sensitive action that needs a fresh confirmation of identity. */
 type Action =

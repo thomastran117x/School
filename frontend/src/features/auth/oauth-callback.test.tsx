@@ -41,10 +41,10 @@ beforeEach(() => router.replace.mockReset());
 afterEach(() => vi.unstubAllGlobals());
 
 describe("OAuthCallback", () => {
-  it("restores the session the API started and goes to the role's home", async () => {
+  it("restores the session the API started and goes to My Courses", async () => {
     const api = mockApi({ "/api/auth/refresh": () => json(200, tokens("ADMIN")) });
     renderAt("signed_in");
-    await waitFor(() => expect(router.replace).toHaveBeenCalledWith("/admin"));
+    await waitFor(() => expect(router.replace).toHaveBeenCalledWith("/courses"));
     expect(api.callsTo("/api/auth/refresh")).toHaveLength(1);
   });
 

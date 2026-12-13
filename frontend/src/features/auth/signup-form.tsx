@@ -7,20 +7,17 @@ import { Alert } from "@/components/ui/alert";
 import { Button } from "@/components/ui/button";
 import { PasswordField } from "@/components/ui/password-field";
 import { TextField } from "@/components/ui/text-field";
-import { signup } from "@/lib/auth/api";
-import { enabledProviders } from "@/lib/auth/providers";
-
 import {
   FormErrorAlert,
   LINK_CLASS,
-  PASSWORD_MAX,
-  PASSWORD_MIN,
   apiFieldErrors,
   commonFailure,
-  emailError,
-  newPasswordError,
   type FormError,
-} from "./form-errors";
+} from "@/lib/api/errors";
+import { signup } from "@/lib/auth/api";
+import { enabledProviders } from "@/lib/auth/providers";
+
+import { PASSWORD_MAX, PASSWORD_MIN, emailError, newPasswordError } from "./field-rules";
 import { ProviderButtons } from "./provider-buttons";
 import { ResendVerification } from "./resend-verification";
 

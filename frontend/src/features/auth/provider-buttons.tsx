@@ -4,11 +4,10 @@ import { useState, type JSX } from "react";
 
 import { GoogleMark, MicrosoftMark } from "@/components/ui/provider-marks";
 import { ApiError } from "@/lib/api/client";
+import { FormErrorAlert, commonFailure, type FormError } from "@/lib/api/errors";
 import { startOAuth } from "@/lib/auth/api";
 import { PROVIDER_NAMES } from "@/lib/auth/providers";
 import type { OAuthProvider } from "@/lib/auth/types";
-
-import { FormErrorAlert, commonFailure, type FormError } from "./form-errors";
 
 const MARKS: Record<OAuthProvider, () => JSX.Element> = {
   google: GoogleMark,

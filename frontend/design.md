@@ -1,19 +1,19 @@
 # Frontend Design System and Product Guidelines
 
-> **Status:** Design specification · **Product:** School Course Application System · **Scope:** Student and administrator web application  
+> **Status:** Design specification · **Product:** School, a course-centric learning management system · **Scope:** Student, instructor and administrator web application  
 > **Implementation context:** Next.js 16, React 19, TypeScript, Tailwind CSS 4 (see `frontend/package.json`).  
 > This is a design contract, not a claim that the described components already exist.
 
 ## 1. Product intent
 
-School is a task-oriented academic application. Students should be able to find courses, understand requirements, submit an application, and track decisions. Administrators should be able to review and resolve applications quickly and accurately.
+School is a task-oriented, course-centric learning management system. Instructors create courses, publish them and share a join code; students join with that code and find everything under **My Courses**. Administrators provision instructors and oversee the platform. There is no public catalogue and no application or approval queue: membership comes only from a join code, and the API decides every permission.
 
 The interface should feel like **credible university software**: restrained, legible, calm, reliable, and information-dense where needed. Prioritize usability and trust over spectacle. Avoid a generic AI-generated SaaS aesthetic.
 
 **Design principles**
 1. **Clarity over decoration.** Every visual element should help orientation, comprehension, or action.
 2. **A recognizable identity, not a template.** Use a disciplined academic visual language and consistent components.
-3. **Content first.** Real course codes, prerequisites, deadlines, statuses, and administrative context are the focal points.
+3. **Content first.** Real course titles, codes, terms, statuses, dates and people are the focal points.
 4. **Progressive disclosure.** Show the essential information first; expose detail without overwhelming the user.
 5. **Accessible by default.** Keyboard, screen reader, reduced-motion, and mobile usage are first-class.
 6. **Predictable interactions.** Forms, confirmations, errors, and navigation behave consistently across the application.
@@ -53,9 +53,9 @@ Use semantic CSS variables and Tailwind utilities; avoid arbitrary hex values in
 | `--primary` | `#174A67` | Primary actions, active navigation |
 | `--primary-hover` | `#103B53` | Primary hover |
 | `--focus` | `#146B9A` | Visible focus ring |
-| `--success` | `#176449` | Accepted / success |
-| `--warning` | `#895800` | Pending / caution |
-| `--danger` | `#A12B36` | Rejected / destructive |
+| `--success` | `#176449` | Confirmation / success |
+| `--warning` | `#895800` | Draft / caution |
+| `--danger` | `#A12B36` | Errors / destructive |
 
 Ensure actual foreground/background pairs meet WCAG contrast requirements; do not assume a token alone is sufficient. Use status text and icons alongside colour. Dark mode is optional; if implemented, use a complete semantic token set rather than CSS inversion.
 
@@ -79,68 +79,61 @@ Ensure actual foreground/background pairs meet WCAG contrast requirements; do no
 
 ## 4. Information architecture
 
-### Student navigation
-- **Courses:** browse and inspect available offerings.
-- **My Applications:** review submitted applications and their statuses.
-- **Account:** profile, linked sign-in methods (when supported), security, and account deletion.
+### Main navigation
+- **My Courses** (everyone): the landing page after sign-in; courses taught and courses taken.
+- **New course** (global instructors and administrators): create a course.
+- **Administration** (administrators): platform administration.
+- **Account menu:** account settings and sign out.
 
-### Administrator navigation
-- **Applications:** review queue with filters and decision tools.
-- **Courses:** manage course offerings.
-- **Account:** profile and security settings.
+Global roles only decide which of these entries appear. Inside a course, what a person may do comes from their course membership (`INSTRUCTOR` or `STUDENT`) and the API's `can_manage` hint; the same person can teach one course and take another.
 
-Only display navigation that the authenticated role can use. Authorization must also be enforced by the backend.
+### Course workspace
+Every page of a course shares one header (title, code, term, status and the viewer's role) and section navigation: **Overview** and **People** today, then **Modules**, **Assignments**, **Announcements** and **Grades** as their features arrive. Show only sections that exist; never link to an unbuilt page.
+
+Only display navigation and controls the user can use. Authorization must also be enforced by the backend, and a hidden control is never the only protection.
 
 ### Layout patterns
-- Desktop: compact top bar with product name, primary navigation, and account menu; optional left sidebar for complex admin workflows.
+- Desktop: compact top bar with product name, primary navigation, and account menu.
 - Mobile: accessible collapsible navigation; never hide essential actions behind hover-only menus.
 - Every page: descriptive heading, brief context when necessary, and a clear primary action.
 - Use breadcrumbs only for nested views where they improve orientation.
-- Prefer tables for administrative review queues, and list rows or restrained cards for student course browsing.
+- Use list rows for courses; use tables for rosters on wide screens with a stacked list below 640 px.
 
 ## 5. Page-level specifications
 
-### 5.1 Course catalogue
-- Page title: **Courses**. Include academic term when relevant.
-- Search by course name/code; filters only for fields actually supported by the backend.
-- Each result shows course code, title, short description, application deadline, and availability when authoritative.
-- Use one consistent “View details” affordance. Do not show an “Apply” button if eligibility/status is unknown without clearly communicating that.
-- Include useful empty search results, loading skeletons, and a recoverable error state.
-- Use real seed/test content labelled as such in development; no invented live statistics.
+### 5.1 My Courses
+- Page title: **My Courses**. Sections **Teaching** and **Enrolled**, each from the API's role filter, most recently joined first.
+- Show Teaching when the user teaches a course or may create one; hide an empty Enrolled section for someone who only teaches.
+- Each row: title, code and term (tabular numerals), and a text badge for **Draft** or **Archived**; published courses need no badge.
+- Paginate with "Show more" over the API cursor; never invent totals.
+- Empty states say what to do next: create a course, or ask the instructor for a join code.
+- Refetch on every visit so a course just joined or created appears without a reload.
 
-### 5.2 Course detail
-- Clear title with course code, term, description, prerequisites, deadline, and capacity/availability if supported.
-- A distinct application action and concise explanation of what happens next.
-- Disable or replace the action with a reason for closed applications, already-applied courses, or unavailable offerings.
-- Separate confirmed requirements from advisory information.
+### 5.2 Course workspace and overview
+- Header: title, code, term, status badge and the viewer's role.
+- Overview: description, instructor, publication or archive date, and entry points to the course's sections.
+- A course that is missing, hidden or not shared with the user shows one neutral "not available" state; do not reveal whether it exists.
+- Archived courses show a read-only, historical notice. Drafts show managers that only instructors can see them.
 
-### 5.3 Application submission
-- Keep the workflow short. Show a review/confirmation step only when it prevents meaningful errors.
-- Display course, term, key requirements, and an explicit submission action.
-- Prevent accidental double submissions and show server-side validation errors inline.
-- On success, show confirmation and a direct link to **My Applications**.
-- Never claim an application was submitted until the server confirms it.
+### 5.3 Course editor (create and edit)
+- Fields: title (required), course code and term (optional), description. Validate the API's limits inline and map server field errors to the same fields.
+- New courses start as drafts; a successful create goes to the new course.
+- Editing sends the course version; if someone else changed the course, explain it and offer to load the latest version.
+- Publish, archive and restore are explicit, confirmed actions that explain their consequences (archiving removes the join code and stops new joins; members keep history).
+- Instructors can preview a draft as students will see it.
 
-### 5.4 My Applications
-- Show course, submitted date, current status, and next steps.
-- Status vocabulary: **Pending**, **Accepted**, **Rejected**. Use consistent semantic badges with text.
-- Do not equate “Accepted” with “Enrolled” unless enrolment is actually implemented.
-- Provide an intentional empty state with a link to browse courses.
+### 5.4 Join a course
+- One labelled field for the join code, with its format in the help text. Accept spaces, hyphens and either case.
+- On success, go to the course and confirm the membership there. Joining a course the user already belongs to is not an error.
+- An unusable code gets one message whether it is unknown, expired, replaced or for an archived course; do not reveal which.
+- Explain throttling ("Wait a minute, then try again.") without counting attempts.
+- Never put a join code in a URL.
 
-### 5.5 Administrator review queue
-- Table columns: student, course, submitted date, status, and review action.
-- Filtering/sorting should reflect server-supported semantics; preserve query state in the URL where useful.
-- Row selection opens a review detail view with application context and decision history.
-- Acceptance/rejection requires clear confirmation when consequential, and records who decided and when.
-- Avoid colour-only distinctions and misleading optimistic success states.
-- For large datasets, use server pagination and clear total/result counts if available.
-
-### 5.6 Authentication and account
-- Compact, readable login/signup screens with clear labels, password visibility toggle, and useful validation.
-- Google and Microsoft sign-in buttons should use accurate provider names/approved marks; never fake provider branding.
-- Explain email verification, password reset, session expiry, and sign-out states.
-- Account settings include editable profile information, security actions, and a separate destructive account deletion section.
-- Account deletion requires explicit consequences and recent reauthentication; do not use a misleading one-click delete.
+### 5.5 People and join code
+- Roster: Instructors, then Students, with names and join dates. Email addresses appear only when the API returns them (to course managers).
+- Course managers see the join-code panel: the current code and its expiry, copy, replace and turn off joining. Replacing or turning off is confirmed and stops the old code at once.
+- Drafts cannot have a code until published; archived courses accept no new members.
+- Members may leave a course (with confirmation); the course owner cannot.
 
 ## 6. Component design rules
 
@@ -190,18 +183,18 @@ Every data-driven screen must explicitly handle:
 - Verify contrast (4.5:1 for normal text, 3:1 for large text and relevant UI boundaries).
 - Never use placeholders as labels.
 - Announce important asynchronous status changes accessibly.
-- Write plain, specific microcopy: “Submit application”, “Application submitted”, “Application deadline has passed”.
+- Write plain, specific microcopy: “Create course”, “Course published”, “This join code isn't valid”.
 - Use Canadian English consistently (e.g. **enrolment**, **centre**, **cancelled**); use localized date/time formats and include time zone when deadlines matter.
-- Do not fabricate acceptance rates, course availability, student counts, or deadlines.
+- Do not fabricate enrolment counts, activity, grades, or deadlines.
 
 ## 10. Next.js and frontend engineering
 
 - Prefer Next.js App Router and server components for non-interactive data presentation; use client components only where interactivity requires them.
 - Keep server-only credentials and privileged backend calls on the server.
-- Treat the Rust API as authoritative for authorization, application state, and validation.
+- Treat the Rust API as authoritative for authorization, course and membership state, and validation.
 - Define typed API request/response contracts and centralize HTTP error translation.
 - Never put refresh tokens in localStorage; coordinate secure HttpOnly cookie behaviour and CSRF protection with backend design.
-- Use feature-oriented modules for courses, applications, auth, and admin rather than a giant `components/` folder.
+- Use feature-oriented modules for courses, auth, account and admin rather than a giant `components/` folder.
 - Keep component styles token-driven; no ad hoc arbitrary values unless documented.
 - Use Tailwind 4 theme tokens/CSS variables; avoid a separate, conflicting style system.
 - Prefer server-rendered initial states when appropriate, with explicit client-side mutation and refresh patterns.
@@ -210,33 +203,32 @@ Every data-driven screen must explicitly handle:
 
 ```text
 frontend/
-├── app/
-│   ├── (auth)/
-│   ├── (student)/
-│   ├── (admin)/
-│   └── globals.css
-├── components/
-│   ├── ui/
-│   └── layout/
-├── features/
-│   ├── auth/
-│   ├── courses/
-│   ├── applications/
-│   └── admin/
-├── lib/
-│   ├── api/
-│   ├── auth/
-│   └── utils/
-└── tests/
+├── e2e/                 # Playwright journeys (API mocked at the network layer)
+└── src/
+    ├── app/
+    │   ├── (auth)/      # sign-in, signup, recovery
+    │   ├── (app)/       # signed-in pages inside the app shell
+    │   └── globals.css
+    ├── components/
+    │   ├── ui/
+    │   └── layout/
+    ├── features/
+    │   ├── auth/
+    │   ├── account/
+    │   └── courses/
+    └── lib/
+        ├── api/
+        ├── auth/
+        └── courses/
 ```
 
 ## 11. Design review checklist
 
 Before merging a new page or major UI change:
 
-- [ ] Does it solve a real student/admin task without decorative clutter?
+- [ ] Does it solve a real student, instructor or administrator task without decorative clutter?
 - [ ] Are hierarchy, spacing, typography, colours, and components consistent with this document?
-- [ ] Are real course/application fields presented accurately without fabricated data?
+- [ ] Are real course and membership fields presented accurately without fabricated data?
 - [ ] Is there one clear primary action and understandable navigation?
 - [ ] Are loading, empty, error, success, and permission states covered?
 - [ ] Does it work on keyboard, screen reader, mobile, and reduced-motion settings?
@@ -247,8 +239,8 @@ Before merging a new page or major UI change:
 ## 12. Design decisions to revisit
 
 - Confirm institutional branding and whether any school-specific colours, logos, or typography are authorized.
-- Confirm supported course filters and prerequisite information before designing controls.
-- Confirm whether acceptance is a final decision or a precursor to enrolment.
+- Decide how Modules, Assignments, Announcements and Grades join the course workspace as they are built.
+- Decide whether administrators need a course directory beyond their own My Courses.
 - ~~Confirm backend auth transport and CSRF strategy.~~ Decided: the access token is held in memory and sent as a bearer token. The refresh token is an HttpOnly `SameSite=Strict` cookie scoped to `/api/auth`. Cookie routes require `X-CSRF-Protection: 1`. The browser calls the API directly with CORS credentials. See `frontend/README.md`.
 - Decide whether admin users require a persistent sidebar as their workflow grows.
 
