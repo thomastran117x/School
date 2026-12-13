@@ -145,8 +145,8 @@ mod tests {
         features::{
             auth::{
                 identity::{
-                    AccountStatus, IdentityProvider, LinkedIdentity, Role, SignInMethods,
-                    UserAccount,
+                    AccountStatus, EmailAddress, IdentityProvider, LinkedIdentity, Role,
+                    SignInMethods, UserAccount,
                 },
                 service::tests::account,
             },
@@ -217,6 +217,14 @@ mod tests {
         async fn unlink(&self, user_id: Uuid, provider: IdentityProvider) -> Result<(), UserError> {
             self.unlinks.lock().unwrap().push((user_id, provider));
             self.unlink_outcome.map_or(Ok(()), Err)
+        }
+
+        async fn find_by_email(&self, _email: &EmailAddress) -> Result<UserAccount, UserError> {
+            self.outcome.clone()
+        }
+
+        async fn set_instructor(&self, _: Uuid, _: Uuid, _: bool) -> Result<(), UserError> {
+            self.outcome.clone().map(|_| ())
         }
     }
 

@@ -21,7 +21,8 @@
 //! [`ActiveAccount::require_role`].
 //!
 //! Roles match exactly: an administrator does not pass a student guard. Routes
-//! open to both use [`AuthenticatedPrincipal`]. Course-scoped permissions
+//! open to everyone use [`AuthenticatedPrincipal`], and routes open to several
+//! roles use [`ActiveAccount::require_any_role`]. Course-scoped permissions
 //! (instructor or student *of a course*) come from memberships, not from these
 //! global roles (#117).
 
@@ -142,11 +143,20 @@ impl ActiveAccount {
     /// [`AppError::Forbidden`] when the stored role differs, for example after
     /// a demotion that the caller's token predates.
     pub fn require_role(&self, role: Role) -> Result<&UserAccount, AppError> {
-        if self.account.role == role {
+        self.require_any_role(&[role])
+    }
+
+    /// Requires the account's **current** role to be one of `roles`.
+    ///
+    /// # Errors
+    ///
+    /// [`AppError::Forbidden`] when the stored role is none of them.
+    pub fn require_any_role(&self, roles: &[Role]) -> Result<&UserAccount, AppError> {
+        if roles.contains(&self.account.role) {
             Ok(&self.account)
         } else {
             tracing::debug!(
-                required = ?role,
+                required = ?roles,
                 actual = ?self.account.role,
                 "request rejected: current role not permitted"
             );

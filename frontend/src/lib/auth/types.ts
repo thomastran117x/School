@@ -1,5 +1,5 @@
 /** Global role of a user, as returned by the API. */
-export type Role = "STUDENT" | "ADMIN";
+export type Role = "STUDENT" | "INSTRUCTOR" | "ADMIN";
 
 /** The signed-in user, from the login and refresh responses. */
 export interface SessionUser {

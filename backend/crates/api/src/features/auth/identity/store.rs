@@ -22,7 +22,7 @@ use thiserror::Error;
 use super::{
     AccountStatus, EmailAddress, IdentityProvider, NewExternalIdentity, NewLocalCredential,
     NewStudentAccount, PasswordHash, Role,
-    entities::{external_identity, local_credential, user},
+    entities::{account_role_change, external_identity, local_credential, user},
 };
 use crate::infrastructure::{DatabaseClient, DatabaseError};
 
@@ -92,6 +92,21 @@ pub enum UnlinkOutcome {
     LastMethod,
     /// The account is missing or may not sign in.
     AccountUnavailable,
+}
+
+/// Result of granting or revoking the global instructor role.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum InstructorOutcome {
+    /// The role changed and the change was recorded.
+    Changed,
+    /// The account already was in the requested state; nothing was written.
+    Unchanged,
+    /// The account is missing or closed.
+    AccountUnavailable,
+    /// The email address is not verified, so the role cannot be granted.
+    Unverified,
+    /// The account is an administrator, whose role is never changed here.
+    Administrator,
 }
 
 /// Display name given to every deleted account.
@@ -300,6 +315,19 @@ pub trait IdentityStore: Send + Sync {
         id: Uuid,
         password_hash: PasswordHash,
     ) -> Result<bool, IdentityStoreError>;
+
+    /// Grants (`true`) or revokes (`false`) the global instructor role of `id` on
+    /// behalf of the administrator `actor`.
+    ///
+    /// The role and its `account_role_changes` record are written in one
+    /// transaction holding the user row lock, so every change is recorded once.
+    /// Course memberships are never touched.
+    async fn set_instructor(
+        &self,
+        actor: Uuid,
+        id: Uuid,
+        granted: bool,
+    ) -> Result<InstructorOutcome, IdentityStoreError>;
 }
 
 /// [`IdentityStore`] backed by the shared MySQL pool.
@@ -507,6 +535,77 @@ impl IdentityStore for MySqlIdentityStore {
             .await
             .map_err(|error| unavailable("replace_password", &error))
     }
+
+    async fn set_instructor(
+        &self,
+        actor: Uuid,
+        id: Uuid,
+        granted: bool,
+    ) -> Result<InstructorOutcome, IdentityStoreError> {
+        self.database
+            .run(move |db| Box::pin(set_instructor(db, actor, id, granted)))
+            .await
+            .map_err(|error| unavailable("set_instructor", &error))
+    }
+}
+
+/// Changes the instructor role and records it. See [`IdentityStore::set_instructor`].
+///
+/// # Errors
+///
+/// Returns the `DbErr` of any failed statement; the transaction then rolls back
+/// on drop and nothing changes.
+pub(crate) async fn set_instructor<C>(
+    db: &C,
+    actor: Uuid,
+    id: Uuid,
+    granted: bool,
+) -> Result<InstructorOutcome, DbErr>
+where
+    C: TransactionTrait,
+{
+    let txn = db.begin().await?;
+    let account = user::Entity::find_by_id(id)
+        .lock_exclusive()
+        .one(&txn)
+        .await?
+        .map(UserAccount::from)
+        .filter(UserAccount::can_sign_in);
+    let refused = match &account {
+        None => Some(InstructorOutcome::AccountUnavailable),
+        Some(account) => match (account.role, granted) {
+            (Role::Admin, _) => Some(InstructorOutcome::Administrator),
+            (Role::Instructor, true) | (Role::Student, false) => Some(InstructorOutcome::Unchanged),
+            (Role::Student, true) if !account.email_verified => Some(InstructorOutcome::Unverified),
+            (Role::Student, true) | (Role::Instructor, false) => None,
+        },
+    };
+    if let Some(outcome) = refused {
+        txn.rollback().await?;
+        return Ok(outcome);
+    }
+    let (old_role, new_role) = if granted {
+        (Role::Student, Role::Instructor)
+    } else {
+        (Role::Instructor, Role::Student)
+    };
+    user::Entity::update_many()
+        .col_expr(user::Column::Role, Expr::value(new_role.into_value()))
+        .filter(user::Column::Id.eq(id))
+        .exec(&txn)
+        .await?;
+    account_role_change::Entity::insert(account_role_change::ActiveModel {
+        id: ActiveValue::Set(Uuid::now_v7()),
+        user_id: ActiveValue::Set(id),
+        actor_user_id: ActiveValue::Set(actor),
+        old_role: ActiveValue::Set(old_role),
+        new_role: ActiveValue::Set(new_role),
+        ..Default::default()
+    })
+    .exec_without_returning(&txn)
+    .await?;
+    txn.commit().await?;
+    Ok(InstructorOutcome::Changed)
 }
 
 /// Locks the user row and returns whether the account may sign in.
@@ -955,6 +1054,121 @@ mod tests {
             assert!(user.email_verified_at.is_none());
             let credential = credential.expect("credential row exists");
             assert_eq!(credential.password_hash.expose(), HASH);
+        }
+
+        /// Creates an account, verified unless stated otherwise.
+        async fn new_account(store: &MySqlIdentityStore, verified: bool) -> Uuid {
+            let account = NewStudentAccount::new(&unique_email(), "Role".to_owned());
+            let SignupOutcome::Created(id) =
+                store.create_local_student(account, hash()).await.unwrap()
+            else {
+                panic!("signup should create an account");
+            };
+            if verified {
+                assert!(store.mark_email_verified(id).await.unwrap());
+            }
+            id
+        }
+
+        /// The recorded role changes of `user_id`, oldest first.
+        async fn role_changes(client: &DatabaseClient, user_id: Uuid) -> Vec<(Uuid, Role, Role)> {
+            client
+                .run(move |db| {
+                    Box::pin(
+                        account_role_change::Entity::find()
+                            .filter(account_role_change::Column::UserId.eq(user_id))
+                            .order_by_asc(account_role_change::Column::CreatedAt)
+                            .order_by_asc(account_role_change::Column::Id)
+                            .all(db),
+                    )
+                })
+                .await
+                .unwrap()
+                .into_iter()
+                .map(|change| (change.actor_user_id, change.old_role, change.new_role))
+                .collect()
+        }
+
+        #[tokio::test]
+        #[ignore = "requires the integration-test MySQL instance (DATABASE_URL)"]
+        async fn instructor_changes_are_recorded_once_and_refused_for_ineligible_accounts() {
+            let client = client().await;
+            let store = MySqlIdentityStore::new(client.clone());
+            let actor = new_account(&store, true).await;
+            let target = new_account(&store, true).await;
+
+            for (granted, outcome) in [
+                (false, InstructorOutcome::Unchanged),
+                (true, InstructorOutcome::Changed),
+                (true, InstructorOutcome::Unchanged),
+            ] {
+                let actual = store.set_instructor(actor, target, granted).await.unwrap();
+                assert_eq!(actual, outcome);
+            }
+            let account = store.find_user(target).await.unwrap().unwrap();
+            assert_eq!(account.role, Role::Instructor);
+            assert_eq!(
+                store.set_instructor(actor, target, false).await.unwrap(),
+                InstructorOutcome::Changed
+            );
+            assert_eq!(
+                role_changes(&client, target).await,
+                [
+                    (actor, Role::Student, Role::Instructor),
+                    (actor, Role::Instructor, Role::Student)
+                ]
+            );
+
+            let unverified = new_account(&store, false).await;
+            let admin = new_account(&store, true).await;
+            client
+                .run(move |db| {
+                    Box::pin(
+                        user::Entity::update_many()
+                            .col_expr(user::Column::Role, Expr::value(Role::Admin.into_value()))
+                            .filter(user::Column::Id.eq(admin))
+                            .exec(db),
+                    )
+                })
+                .await
+                .unwrap();
+            let deleted = new_account(&store, true).await;
+            store.delete_account(deleted).await.unwrap();
+            for (id, granted, outcome) in [
+                (unverified, true, InstructorOutcome::Unverified),
+                (admin, true, InstructorOutcome::Administrator),
+                (admin, false, InstructorOutcome::Administrator),
+                (deleted, true, InstructorOutcome::AccountUnavailable),
+                (Uuid::now_v7(), true, InstructorOutcome::AccountUnavailable),
+            ] {
+                let actual = store.set_instructor(actor, id, granted).await.unwrap();
+                assert_eq!(actual, outcome);
+                assert!(role_changes(&client, id).await.is_empty());
+            }
+        }
+
+        #[tokio::test(flavor = "multi_thread")]
+        #[ignore = "requires the integration-test MySQL instance (DATABASE_URL)"]
+        async fn concurrent_instructor_grants_record_one_change() {
+            let client = client().await;
+            let store = MySqlIdentityStore::new(client.clone());
+            let actor = new_account(&store, true).await;
+            let target = new_account(&store, true).await;
+
+            let grants: Vec<_> = (0..8)
+                .map(|_| {
+                    let store = store.clone();
+                    tokio::spawn(async move { store.set_instructor(actor, target, true).await })
+                })
+                .collect();
+            let mut changed = 0;
+            for grant in grants {
+                if grant.await.unwrap().unwrap() == InstructorOutcome::Changed {
+                    changed += 1;
+                }
+            }
+            assert_eq!(changed, 1);
+            assert_eq!(role_changes(&client, target).await.len(), 1);
         }
 
         #[tokio::test]

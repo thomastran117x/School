@@ -22,13 +22,18 @@ const MAX_TENANT_ID_LEN: usize = 64;
 /// PHC prefix of every accepted password hash.
 const ARGON2ID_PHC_PREFIX: &str = "$argon2id$";
 
-/// Authorization role of a user.
+/// Global authorization role of a user.
+///
+/// It is account-wide and unrelated to the per-course role in a membership.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, EnumIter, DeriveActiveEnum)]
 #[sea_orm(rs_type = "String", db_type = "String(StringLen::N(16))")]
 pub enum Role {
     /// A student; the only role public signup can create.
     #[sea_orm(string_value = "STUDENT")]
     Student,
+    /// May create courses; granted and revoked only by an administrator.
+    #[sea_orm(string_value = "INSTRUCTOR")]
+    Instructor,
     /// An administrator; provisioned out-of-band only.
     #[sea_orm(string_value = "ADMIN")]
     Admin,
@@ -265,7 +270,7 @@ mod tests {
 
     #[test]
     fn enum_values_match_the_migration_check_constraints() {
-        assert_eq!(db_values::<Role>(), ["STUDENT", "ADMIN"]);
+        assert_eq!(db_values::<Role>(), ["STUDENT", "INSTRUCTOR", "ADMIN"]);
         assert_eq!(
             db_values::<AccountStatus>(),
             [

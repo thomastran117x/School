@@ -66,6 +66,15 @@ pub enum AppError {
     /// The request conflicts with current state. The message is client-safe.
     #[error("conflict: {0}")]
     Conflict(String),
+    /// A conflict clients must be able to tell apart by its stable `code`. Both
+    /// parts are client-safe constants.
+    #[error("conflict: {code}")]
+    ConflictWith {
+        /// Stable machine-readable error code.
+        code: &'static str,
+        /// Human-readable, client-safe message.
+        message: &'static str,
+    },
     /// The request body exceeded the configured limit.
     #[error("payload too large")]
     PayloadTooLarge,
@@ -144,7 +153,9 @@ impl AppError {
             Self::Forbidden | Self::ReauthenticationRequired => StatusCode::FORBIDDEN,
             Self::NotFound => StatusCode::NOT_FOUND,
             Self::MethodNotAllowed => StatusCode::METHOD_NOT_ALLOWED,
-            Self::Conflict(_) | Self::LastSignInMethod => StatusCode::CONFLICT,
+            Self::Conflict(_) | Self::ConflictWith { .. } | Self::LastSignInMethod => {
+                StatusCode::CONFLICT
+            }
             Self::PayloadTooLarge => StatusCode::PAYLOAD_TOO_LARGE,
             Self::TooManyRequests { .. } => StatusCode::TOO_MANY_REQUESTS,
             Self::ServiceUnavailable { .. } | Self::DependencyUnavailable => {
@@ -167,6 +178,7 @@ impl AppError {
             Self::NotFound => "not_found",
             Self::MethodNotAllowed => "method_not_allowed",
             Self::Conflict(_) => "conflict",
+            Self::ConflictWith { code, .. } => code,
             Self::LastSignInMethod => "last_sign_in_method",
             Self::PayloadTooLarge => "payload_too_large",
             Self::TooManyRequests { .. } => "rate_limited",
@@ -180,6 +192,7 @@ impl AppError {
     fn public_message(&self) -> &str {
         match self {
             Self::Validation(message) | Self::Conflict(message) => message,
+            Self::ConflictWith { message, .. } => message,
             Self::UnprocessableEntity(_) => "request validation failed",
             Self::InvalidToken => "this link is invalid or has expired",
             Self::Unauthorized => "authentication required",
@@ -297,6 +310,14 @@ mod tests {
                 AppError::Conflict("dup".into()),
                 StatusCode::CONFLICT,
                 "conflict",
+            ),
+            (
+                AppError::ConflictWith {
+                    code: "stale_version",
+                    message: "reload and try again",
+                },
+                StatusCode::CONFLICT,
+                "stale_version",
             ),
             (
                 AppError::PayloadTooLarge,

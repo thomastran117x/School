@@ -54,18 +54,18 @@ expect_rejected() {
     fi
 }
 
-DOMAIN_TABLES="'users', 'local_credentials', 'external_identities', 'courses', 'course_memberships'"
+DOMAIN_TABLES="'users', 'local_credentials', 'external_identities', 'courses', 'course_memberships', 'account_role_changes'"
 
 assert_schema_contract() {
     assert_scalar \
         "the number of domain tables" \
-        "5" \
+        "6" \
         "SELECT COUNT(*) FROM information_schema.tables WHERE table_schema = DATABASE() AND table_name IN (${DOMAIN_TABLES});"
 
     assert_scalar \
         "binary UUID columns" \
-        "8" \
-        "SELECT COUNT(*) FROM information_schema.columns WHERE table_schema = DATABASE() AND data_type = 'binary' AND character_maximum_length = 16 AND CONCAT(table_name, '.', column_name) IN ('users.id', 'local_credentials.user_id', 'external_identities.id', 'external_identities.user_id', 'courses.id', 'courses.owner_user_id', 'course_memberships.course_id', 'course_memberships.user_id');"
+        "11" \
+        "SELECT COUNT(*) FROM information_schema.columns WHERE table_schema = DATABASE() AND data_type = 'binary' AND character_maximum_length = 16 AND CONCAT(table_name, '.', column_name) IN ('users.id', 'local_credentials.user_id', 'external_identities.id', 'external_identities.user_id', 'courses.id', 'courses.owner_user_id', 'course_memberships.course_id', 'course_memberships.user_id', 'account_role_changes.id', 'account_role_changes.user_id', 'account_role_changes.actor_user_id');"
 
     assert_scalar \
         "password hash columns (only in local_credentials)" \
@@ -79,8 +79,8 @@ assert_schema_contract() {
 
     assert_scalar \
         "audit-preserving foreign keys" \
-        "3" \
-        "SELECT COUNT(*) FROM information_schema.referential_constraints WHERE constraint_schema = DATABASE() AND constraint_name IN ('fk_courses_owner', 'fk_course_memberships_course', 'fk_course_memberships_user') AND update_rule = 'RESTRICT' AND delete_rule = 'RESTRICT';"
+        "5" \
+        "SELECT COUNT(*) FROM information_schema.referential_constraints WHERE constraint_schema = DATABASE() AND constraint_name IN ('fk_courses_owner', 'fk_course_memberships_course', 'fk_course_memberships_user', 'fk_account_role_changes_user', 'fk_account_role_changes_actor') AND update_rule = 'RESTRICT' AND delete_rule = 'RESTRICT';"
 
     assert_scalar \
         "auth-only cascading foreign keys" \
@@ -89,13 +89,13 @@ assert_schema_contract() {
 
     assert_scalar \
         "all foreign keys" \
-        "5" \
+        "7" \
         "SELECT COUNT(*) FROM information_schema.referential_constraints WHERE constraint_schema = DATABASE();"
 
     assert_scalar \
         "named check constraints" \
-        "19" \
-        "SELECT COUNT(*) FROM information_schema.table_constraints WHERE constraint_schema = DATABASE() AND constraint_type = 'CHECK' AND constraint_name IN ('ck_users_role', 'ck_users_account_status', 'ck_users_deleted_state', 'ck_users_deletion_requested', 'ck_users_email_presence', 'ck_users_verification_state', 'ck_local_credentials_algorithm', 'ck_local_credentials_hash_format', 'ck_external_identities_provider', 'ck_external_identities_subject_not_empty', 'ck_external_identities_tenant', 'ck_courses_status', 'ck_courses_title_not_blank', 'ck_courses_code_not_blank', 'ck_courses_term_not_blank', 'ck_courses_description_length', 'ck_courses_published_state', 'ck_courses_archived_state', 'ck_course_memberships_role');"
+        "20" \
+        "SELECT COUNT(*) FROM information_schema.table_constraints WHERE constraint_schema = DATABASE() AND constraint_type = 'CHECK' AND constraint_name IN ('ck_users_role', 'ck_users_account_status', 'ck_users_deleted_state', 'ck_users_deletion_requested', 'ck_users_email_presence', 'ck_users_verification_state', 'ck_local_credentials_algorithm', 'ck_local_credentials_hash_format', 'ck_external_identities_provider', 'ck_external_identities_subject_not_empty', 'ck_external_identities_tenant', 'ck_courses_status', 'ck_courses_title_not_blank', 'ck_courses_code_not_blank', 'ck_courses_term_not_blank', 'ck_courses_description_length', 'ck_courses_published_state', 'ck_courses_archived_state', 'ck_course_memberships_role', 'ck_account_role_changes_roles');"
 
     assert_scalar \
         "domain uniqueness constraints" \
@@ -104,8 +104,8 @@ assert_schema_contract() {
 
     assert_scalar \
         "query indexes" \
-        "5" \
-        "SELECT COUNT(DISTINCT index_name) FROM information_schema.statistics WHERE table_schema = DATABASE() AND index_name IN ('idx_users_deletion_queue', 'idx_courses_owner_status', 'idx_courses_status_created_at', 'idx_course_memberships_user_role_created', 'idx_course_memberships_course_role_created');"
+        "7" \
+        "SELECT COUNT(DISTINCT index_name) FROM information_schema.statistics WHERE table_schema = DATABASE() AND index_name IN ('idx_users_deletion_queue', 'idx_courses_owner_status', 'idx_courses_status_created_at', 'idx_course_memberships_user_role_created', 'idx_course_memberships_course_role_created', 'idx_account_role_changes_user_created', 'idx_account_role_changes_actor_created');"
 
     # One role per user and course: the primary key is exactly (course_id, user_id).
     assert_scalar \
@@ -278,6 +278,22 @@ assert_data_contract() {
     expect_rejected \
         "an email without a normalized email" \
         "INSERT INTO users (id, email, display_name, account_status, deletion_requested_at, deleted_at) VALUES (UNHEX('00000000000070008000000000000055'), 'half@example.com', 'Half', 'DELETED', CURRENT_TIMESTAMP(6), CURRENT_TIMESTAMP(6));"
+
+    # Global instructor role and its audit trail.
+    mysql_query "
+        UPDATE users SET role = 'INSTRUCTOR' WHERE id = UNHEX('00000000000070008000000000000007');
+        INSERT INTO account_role_changes (id, user_id, actor_user_id, old_role, new_role)
+        VALUES (UNHEX('00000000000070008000000000000081'), UNHEX('00000000000070008000000000000007'), UNHEX('00000000000070008000000000000002'), 'STUDENT', 'INSTRUCTOR');
+    "
+    expect_rejected \
+        "a role change to the same role" \
+        "INSERT INTO account_role_changes (id, user_id, actor_user_id, old_role, new_role) VALUES (UNHEX('00000000000070008000000000000082'), UNHEX('00000000000070008000000000000007'), UNHEX('00000000000070008000000000000002'), 'STUDENT', 'STUDENT');"
+    expect_rejected \
+        "a role change to an unknown role" \
+        "INSERT INTO account_role_changes (id, user_id, actor_user_id, old_role, new_role) VALUES (UNHEX('00000000000070008000000000000082'), UNHEX('00000000000070008000000000000007'), UNHEX('00000000000070008000000000000002'), 'STUDENT', 'OWNER');"
+    expect_rejected \
+        "a role change by an unknown actor" \
+        "INSERT INTO account_role_changes (id, user_id, actor_user_id, old_role, new_role) VALUES (UNHEX('00000000000070008000000000000082'), UNHEX('00000000000070008000000000000007'), UNHEX('00000000000070008000000000000099'), 'STUDENT', 'INSTRUCTOR');"
 
     # Local credentials.
     expect_rejected \
@@ -502,6 +518,18 @@ cargo run --locked -p migration -- up
 echo "Checking schema and constraint behavior."
 assert_schema_contract
 assert_data_contract
+
+echo "Rolling back the instructor role demotes instructors instead of failing."
+mysql_query "UPDATE users SET role = 'INSTRUCTOR' WHERE id = UNHEX('00000000000070008000000000000001');"
+INSTRUCTOR_MIGRATION_STEPS=1
+cargo run --locked -p migration -- down --num "${INSTRUCTOR_MIGRATION_STEPS}"
+assert_scalar \
+    "the role of an instructor after rolling back" \
+    "STUDENT" \
+    "SELECT role FROM users WHERE id = UNHEX('00000000000070008000000000000001');"
+expect_rejected \
+    "the instructor role after rolling back" \
+    "UPDATE users SET role = 'INSTRUCTOR' WHERE id = UNHEX('00000000000070008000000000000001');"
 
 echo "Rolling back all domain migrations."
 cargo run --locked -p migration -- reset
