@@ -16,8 +16,8 @@ import {
   useCallback,
   useContext,
   useEffect,
+  useEffectEvent,
   useMemo,
-  useRef,
   useState,
   type ReactNode,
 } from "react";
@@ -69,7 +69,7 @@ export function statusBadge(status: CourseStatus): { label: string; tone: "warni
   }
 }
 
-/** Loads the course named by the URL and provides it to the page. */
+/** Loads the course named by the URL (again whenever it is shown) and provides it to the page. */
 export function CourseWorkspace({ children }: { children: ReactNode }) {
   const { courseId } = useParams<{ courseId: string }>();
   // A different course starts from a clean slate.
@@ -90,28 +90,32 @@ function CourseLoader({ courseId, children }: { courseId: string; children: Reac
   const authed = useAuthed();
   const [load, setLoad] = useState<Load>({ kind: "loading" });
   const [retrying, setRetrying] = useState(false);
-  const started = useRef(false);
 
-  const fetchCourse = useCallback(async () => {
-    try {
-      const course = await authed((token) => getCourse(token, courseId));
-      setLoad({ kind: "ready", course });
-    } catch (error) {
-      if (error instanceof SessionEnded) return;
-      // 404 covers missing and hidden courses alike; 400 is a malformed id.
-      if (error instanceof ApiError && (error.status === 404 || error.status === 400)) {
-        setLoad({ kind: "unavailable" });
-      } else {
-        setLoad({ kind: "failed", error: loadFailure(error) });
-      }
-    }
-  }, [authed, courseId]);
+  const fetchCourse = useCallback(
+    () =>
+      authed((token) => getCourse(token, courseId)).then(
+        (course) => setLoad({ kind: "ready", course }),
+        (error: unknown) => {
+          if (error instanceof SessionEnded) return;
+          // 404 covers missing and hidden courses alike; 400 is a malformed id.
+          if (error instanceof ApiError && (error.status === 404 || error.status === 400)) {
+            setLoad({ kind: "unavailable" });
+          } else {
+            setLoad({ kind: "failed", error: loadFailure(error) });
+          }
+        },
+      ),
+    [authed, courseId],
+  );
 
-  useEffect(() => {
-    if (started.current) return;
-    started.current = true;
+  // Runs whenever the course is shown again (the router keeps visited pages
+  // mounted but hidden), so a status changed elsewhere is not left stale.
+  const onShow = useEffectEvent(() => {
     void fetchCourse();
-  }, [fetchCourse]);
+  });
+  useEffect(() => {
+    onShow();
+  }, []);
 
   const replaceCourse = useCallback((course: Course) => setLoad({ kind: "ready", course }), []);
   const course = load.kind === "ready" ? load.course : null;

@@ -1,5 +1,6 @@
 import { render, screen, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
+import { Activity } from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { SessionProvider } from "@/lib/auth/session";
@@ -125,6 +126,33 @@ describe("course overview", () => {
     failing = false;
     await user.click(screen.getByRole("button", { name: "Try again" }));
     expect(await screen.findByRole("heading", { level: 1, name: "Algebra" })).toBeInTheDocument();
+  });
+
+  it("reloads the course when it is shown again", async () => {
+    // The router hides visited pages with <Activity> instead of unmounting them.
+    let archived = false;
+    mockApi({
+      "/api/auth/refresh": () => json(200, tokensFor("STUDENT")),
+      [`/api/courses/${COURSE_ID}`]: () =>
+        json(200, archived ? courseFixture({ status: "ARCHIVED", archived_at: "2026-12-10T10:00:00Z" }) : courseFixture()),
+    });
+    const view = (mode: "visible" | "hidden") => (
+      <SessionProvider>
+        <Activity mode={mode}>
+          <CourseWorkspace>
+            <CourseOverview />
+          </CourseWorkspace>
+        </Activity>
+      </SessionProvider>
+    );
+    const { rerender } = render(view("visible"));
+    await screen.findByRole("heading", { level: 1, name: "Algebra" });
+
+    rerender(view("hidden"));
+    archived = true;
+    rerender(view("visible"));
+
+    expect(await screen.findByText("This course is archived.")).toBeInTheDocument();
   });
 
   it("announces that the course is loading", async () => {
