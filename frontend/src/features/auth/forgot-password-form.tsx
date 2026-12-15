@@ -7,15 +7,10 @@ import { useRef, useState, type FormEvent } from "react";
 import { Alert } from "@/components/ui/alert";
 import { Button } from "@/components/ui/button";
 import { TextField } from "@/components/ui/text-field";
+import { FormErrorAlert, LINK_CLASS, commonFailure, type FormError } from "@/lib/api/errors";
 import { forgotPassword } from "@/lib/auth/api";
 
-import {
-  FormErrorAlert,
-  LINK_CLASS,
-  commonFailure,
-  emailError,
-  type FormError,
-} from "./form-errors";
+import { emailError } from "./field-rules";
 
 /**
  * Requests a password-reset email. The confirmation is the same whether or not

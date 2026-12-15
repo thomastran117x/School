@@ -5,9 +5,9 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { Profile, SignInMethods } from "@/lib/account/api";
 import { SessionProvider } from "@/lib/auth/session";
 import type { TokenResponse } from "@/lib/auth/types";
+import { navigation } from "@/lib/navigation";
 import { apiError, json, mockApi, noContent, type Handler } from "@/test/api-mock";
 
-import { navigation } from "../auth/provider-buttons";
 import { AccountSettings } from "./account-settings";
 
 const router = { replace: vi.fn(), push: vi.fn(), prefetch: vi.fn() };

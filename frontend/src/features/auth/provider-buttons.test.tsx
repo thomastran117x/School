@@ -4,9 +4,10 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 
 import { CSRF_HEADER } from "@/lib/api/client";
 import { enabledProviders } from "@/lib/auth/providers";
+import { navigation } from "@/lib/navigation";
 import { apiError, json, mockApi } from "@/test/api-mock";
 
-import { ProviderButtons, navigation } from "./provider-buttons";
+import { ProviderButtons } from "./provider-buttons";
 
 afterEach(() => {
   vi.unstubAllGlobals();

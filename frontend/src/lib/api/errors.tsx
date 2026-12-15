@@ -1,28 +1,12 @@
+/**
+ * Shared translation of {@link ApiError}s into what screens show.
+ *
+ * Forms map their own expected codes first and fall back to
+ * {@link commonFailure} for everything every screen shares.
+ */
+
 import { Alert } from "@/components/ui/alert";
 import { ApiError } from "@/lib/api/client";
-
-/** Light client-side check; the API is authoritative. */
-export const EMAIL_PATTERN = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
-
-/** Password rule shared with the API: 12 to 128 characters, not only spaces. */
-export const PASSWORD_MIN = 12;
-export const PASSWORD_MAX = 128;
-
-/** Returns an inline error for an email field, or `undefined` when it looks valid. */
-export function emailError(value: string): string | undefined {
-  if (!value.trim()) return "Enter your email address.";
-  if (!EMAIL_PATTERN.test(value.trim())) return "Enter an email address like name@example.com.";
-  return undefined;
-}
-
-/** Returns an inline error for a new password, or `undefined` when it meets the rule. */
-export function newPasswordError(value: string): string | undefined {
-  if (!value) return "Enter a password.";
-  if (!value.trim()) return "Use characters other than spaces.";
-  if ([...value].length < PASSWORD_MIN) return `Use at least ${PASSWORD_MIN} characters.`;
-  if ([...value].length > PASSWORD_MAX) return `Use at most ${PASSWORD_MAX} characters.`;
-  return undefined;
-}
 
 /** A form-level failure shown above the fields. */
 export interface FormError {
@@ -62,6 +46,20 @@ export function commonFailure(error: unknown): FormError | null {
   return null;
 }
 
+/**
+ * Describes a failed page load: {@link commonFailure}, or a generic message
+ * for an unexpected status.
+ */
+export function loadFailure(error: unknown): FormError {
+  return (
+    commonFailure(error) ?? {
+      title: "We couldn't load this page.",
+      detail: "Try again.",
+      requestId: error instanceof ApiError ? error.requestId : null,
+    }
+  );
+}
+
 /** Maps the API's 422 field errors onto the form's own field names. */
 export function apiFieldErrors(error: unknown): Record<string, string> {
   if (!(error instanceof ApiError) || error.status !== 422) return {};
@@ -93,6 +91,6 @@ export function FormErrorAlert({ error }: { error: FormError }) {
   );
 }
 
-/** Link styling shared by the authentication screens. */
+/** Inline link styling shared across screens. */
 export const LINK_CLASS =
   "text-primary underline underline-offset-2 hover:text-primary-hover focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-focus";

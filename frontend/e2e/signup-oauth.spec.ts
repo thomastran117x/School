@@ -71,7 +71,7 @@ test("a verification link is redeemed and its token leaves the address bar", asy
   expect(seen.filter((call) => call.path === "/api/auth/verify-email")).toHaveLength(1);
 });
 
-test("provider sign-in returns through the callback to the student home", async ({
+test("provider sign-in returns through the callback to My Courses", async ({
   page,
   baseURL,
 }) => {
@@ -92,11 +92,13 @@ test("provider sign-in returns through the callback to the student home", async 
             json: { access_token: "a.b.c", token_type: "Bearer", expires_in: 900, user },
           }
         : { status: 401, json: { error: { code: "unauthorized", message: "x" } } },
+    "/api/courses/mine": { status: 200, json: { items: [], next_cursor: null } },
   });
   await page.goto("/login");
   await page.getByRole("button", { name: "Continue with Google" }).click();
 
-  await expect(page).toHaveURL(/\/student$/);
+  await expect(page).toHaveURL(/\/courses$/);
+  await expect(page.getByRole("heading", { level: 1, name: "My Courses" })).toBeVisible();
   const start = seen.find((call) => call.path === "/api/auth/oauth/google/start");
   expect(JSON.parse(start?.body ?? "{}")).toEqual({ intent: "signin" });
   const stored = await page.evaluate(() => JSON.stringify(window.localStorage));

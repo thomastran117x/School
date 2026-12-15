@@ -5,9 +5,9 @@ import { useEffect, useRef, useState } from "react";
 
 import { Alert } from "@/components/ui/alert";
 import { ApiError } from "@/lib/api/client";
+import { FormErrorAlert, LINK_CLASS, commonFailure, type FormError } from "@/lib/api/errors";
 import { verifyEmail } from "@/lib/auth/api";
 
-import { FormErrorAlert, LINK_CLASS, commonFailure, type FormError } from "./form-errors";
 import { ResendVerification } from "./resend-verification";
 import { useFragmentToken } from "./use-fragment-token";
 

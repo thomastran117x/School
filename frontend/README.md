@@ -43,7 +43,7 @@ The browser calls the Rust API directly, configured by `NEXT_PUBLIC_API_BASE_URL
 - The **refresh token** is an `HttpOnly; SameSite=Strict` cookie that the API sets and rotates. JavaScript never sees it. Requests use `credentials: "include"`, and refresh and logout send `X-CSRF-Protection: 1`.
 - Refresh is single-flight within a tab and across tabs (Web Locks API). The API treats a reused refresh token as theft and ends the session.
 - The backend must allow this origin with credentials: `CORS_ALLOWED_ORIGINS=http://localhost:3040` and `CORS_ALLOW_CREDENTIALS=true`. The frontend and API must share a site (two `localhost` ports, or `app.` / `api.` subdomains). Safari does not treat `http://localhost` as secure, so with Safari run the API with `APP_ENV=development` and `AUTH_REFRESH_COOKIE_SECURE=false`.
-- Roles only choose the landing page (`/student`, `/admin`); the API authorizes every request.
+- Every signed-in user lands on My Courses (`/courses`); `/` and the old `/student` redirect there. Roles only choose which navigation is shown (administrators also see Administration); the API authorizes every request.
 
 ### Signup, recovery and provider sign-in
 
@@ -58,16 +58,28 @@ The browser calls the Rust API directly, configured by `NEXT_PUBLIC_API_BASE_URL
 - **Provider buttons** ("Continue with Google", "Continue with Microsoft") are shown only for providers listed in `NEXT_PUBLIC_OAUTH_PROVIDERS` (comma-separated, inlined at build time), which must match the providers configured on the API. A click calls `POST /api/auth/oauth/{provider}/start` (with the CSRF header) and then navigates to the returned provider URL; codes, tokens and PKCE values never pass through JavaScript.
 - An email that already has an account is never merged with a provider identity: the callback explains how to sign in the usual way and link the provider from account settings.
 
+### Signed-in pages and My Courses
+
+Every signed-in page sits in the `src/app/(app)/` route group, whose layout is the app shell (`src/components/layout/app-shell.tsx`):
+
+- **Session guard:** the shell resumes the session on load and renders the page only once it is signed in, so private content never flashes. A visitor without a session goes to `/login`. An outage keeps the user on the page with "Try again". If the session ends while a page is open, the page is replaced by a "You're signed out" notice.
+- **Navigation:** a top bar with My Courses (everyone), Administration (administrators), and an account menu with Account settings and Sign out. Below 768 px the navigation collapses into a "Menu" disclosure that closes on Escape and returns focus. The current section is marked with `aria-current="page"`.
+- **My Courses (`/courses`):** two sections from `GET /api/courses/mine`. **Teaching** (`role=INSTRUCTOR`) appears when there are taught courses or the account can create courses; **Enrolled** (`role=STUDENT`) appears unless the user only teaches. Each section pages with "Show more" over `next_cursor`. Rows show the title, code and term, plus a **Draft** or **Archived** badge. The list is fetched on every visit, so new memberships appear without a reload.
+
+**Visited pages stay mounted.** With `cacheComponents`, the router hides pages it leaves with React `<Activity>` instead of unmounting them, and re-runs their effects when they are shown again. Screens that show API data reload in an effect that runs on every showing (a `useEffectEvent`, so a renewed session doesn't trigger it), and sign-out is a full page load (`src/lib/navigation.ts`) so no page or data outlives the session.
+
+Course calls live in `src/lib/courses/api.ts`; authenticated calls go through `useAuthed()` (`src/lib/auth/use-authed.ts`), which refreshes once on a `401` and otherwise sends the user to `/login?reason=expired`.
+
 ### Account settings (`/account`)
 
-A client-guarded page: it resumes the session on load (anonymous visitors go to `/login?reason=expired`), and a `401` mid-session gets one silent refresh before the same redirect. If the refresh fails because of an outage, the user stays on the page with an error and can try again; only a refused refresh means signed out. Everything shown comes from the API (`GET /api/users/me` and `/api/users/me/sign-in-methods`).
+A signed-in page: a `401` mid-session gets one silent refresh before going to `/login?reason=expired`. If the refresh fails because of an outage, the user stays on the page with an error and can try again; only a refused refresh means signed out. Everything shown comes from the API (`GET /api/users/me` and `/api/users/me/sign-in-methods`).
 
 - **Profile:** edit the display name; the success message appears only after the server answers. The email address is read-only; an unconfirmed address shows "Send a new link".
 - **Sign-in methods:** password users get "Reset password" (the forgot-password flow, prefilled). Google and Microsoft can be added or removed. Removing the only way to sign in is disabled here and refused by the API (`409`).
 - **Delete account:** a separate danger section that states the consequences. A dialog (native `<dialog>`: focus moves in, Escape closes, focus returns) asks for the password, or a fresh Google or Microsoft sign-in for accounts without one, then an explicit acknowledgement. Only after the API's `204` does it forget the session and go to `/login?reason=account-deleted`.
 - **Provider round trips:** confirming identity with a provider leaves the page. The pending action (only its kind and provider, never a secret) waits in `sessionStorage` and resumes when the browser comes back with `?oauth=reauthenticated`. `fresh_login_required` means the provider reused an older sign-in; the page asks the user to sign out of the provider and confirm again.
 
-Code layout follows `design.md` §10: `src/components/ui/` (primitives), `src/lib/api/` (typed client and error translation), `src/lib/auth/` (session), and `src/features/auth/` (screens).
+Code layout follows `design.md` §10: `src/components/ui/` (primitives), `src/components/layout/` (app shell), `src/lib/api/` (typed client and error translation), `src/lib/auth/` (session), `src/lib/courses/` (course API), and `src/features/` (screens: `auth`, `account`, `courses`).
 
 ## Checks
 

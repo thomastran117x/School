@@ -45,6 +45,12 @@ async function mockApi(page: Page, login: { status: number; body: unknown }) {
     }
     return route.fulfill({ status: 404, headers: cors(route) });
   });
+  // The page a successful sign-in lands on.
+  await page.route("**/api/courses/**", (route) =>
+    route.request().method() === "OPTIONS"
+      ? route.fulfill({ status: 204, headers: cors(route) })
+      : route.fulfill({ status: 200, headers: cors(route), json: { items: [], next_cursor: null } }),
+  );
 }
 
 async function fillAndSubmit(page: Page, password: string) {
@@ -53,7 +59,7 @@ async function fillAndSubmit(page: Page, password: string) {
   await page.getByRole("button", { name: "Sign in" }).click();
 }
 
-test("a successful local login lands on the student home", async ({ page }) => {
+test("a successful local login lands on My Courses", async ({ page }) => {
   await mockApi(page, {
     status: 200,
     body: { access_token: "a.b.c", token_type: "Bearer", expires_in: 900, user },
@@ -63,8 +69,8 @@ test("a successful local login lands on the student home", async ({ page }) => {
 
   await fillAndSubmit(page, "correct horse battery");
 
-  await expect(page).toHaveURL(/\/student$/);
-  await expect(page.getByRole("heading", { level: 1, name: "Student home" })).toBeVisible();
+  await expect(page).toHaveURL(/\/courses$/);
+  await expect(page.getByRole("heading", { level: 1, name: "My Courses" })).toBeVisible();
   const stored = await page.evaluate(() => ({
     local: JSON.stringify(window.localStorage),
     session: JSON.stringify(window.sessionStorage),
