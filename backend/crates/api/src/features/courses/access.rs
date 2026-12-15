@@ -103,6 +103,12 @@ impl CourseAccess {
         })
     }
 
+    /// Run the course guard against a store test fixture without an HTTP request.
+    #[cfg(test)]
+    pub(crate) fn for_test(account: UserAccount, record: CourseRecord) -> Result<Self, AppError> {
+        Self::resolve(account, Some(record))
+    }
+
     /// The caller's current account.
     pub fn account(&self) -> &UserAccount {
         &self.account

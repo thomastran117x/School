@@ -188,6 +188,11 @@ cargo test --locked -p backend-api --bin backend-api \
     features::courses::store::tests::integration:: \
     -- --ignored
 
+echo "Checking ordered course content, membership and publication visibility."
+cargo test --locked -p backend-api --bin backend-api \
+    features::content::integration:: \
+    -- --ignored
+
 echo "Checking the course workflow end to end (create, publish, join, roster, leave)."
 cargo test --locked -p backend-api --bin backend-api \
     features::courses::e2e_tests:: \

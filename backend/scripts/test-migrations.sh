@@ -54,12 +54,12 @@ expect_rejected() {
     fi
 }
 
-DOMAIN_TABLES="'users', 'local_credentials', 'external_identities', 'courses', 'course_memberships', 'account_role_changes', 'course_join_codes'"
+DOMAIN_TABLES="'users', 'local_credentials', 'external_identities', 'courses', 'course_memberships', 'account_role_changes', 'course_join_codes', 'course_modules', 'course_materials', 'course_announcements'"
 
 assert_schema_contract() {
     assert_scalar \
         "the number of domain tables" \
-        "7" \
+        "10" \
         "SELECT COUNT(*) FROM information_schema.tables WHERE table_schema = DATABASE() AND table_name IN (${DOMAIN_TABLES});"
 
     assert_scalar \
@@ -99,7 +99,7 @@ assert_schema_contract() {
 
     assert_scalar \
         "all foreign keys" \
-        "9" \
+        "13" \
         "SELECT COUNT(*) FROM information_schema.referential_constraints WHERE constraint_schema = DATABASE();"
 
     assert_scalar \
@@ -117,6 +117,14 @@ assert_schema_contract() {
         "7" \
         "SELECT COUNT(DISTINCT index_name) FROM information_schema.statistics WHERE table_schema = DATABASE() AND index_name IN ('idx_users_deletion_queue', 'idx_courses_owner_status', 'idx_courses_status_created_at', 'idx_course_memberships_user_role_created', 'idx_course_memberships_course_role_created', 'idx_account_role_changes_user_created', 'idx_account_role_changes_actor_created');"
 
+    assert_scalar "content UUIDs and references" "8" \
+        "SELECT COUNT(*) FROM information_schema.columns WHERE table_schema = DATABASE() AND column_type = 'binary(16)' AND CONCAT(table_name, '.', column_name) IN ('course_modules.id', 'course_modules.course_id', 'course_materials.id', 'course_materials.module_id', 'course_materials.file_id', 'course_announcements.id', 'course_announcements.course_id', 'course_announcements.author_user_id');"
+    assert_scalar "restrictive content foreign keys" "4" \
+        "SELECT COUNT(*) FROM information_schema.referential_constraints WHERE constraint_schema = DATABASE() AND constraint_name IN ('fk_modules_course', 'fk_materials_module', 'fk_announcements_course', 'fk_announcements_author') AND update_rule = 'RESTRICT' AND delete_rule = 'RESTRICT';"
+    assert_scalar "ordered content indexes" \
+        "idx_announcements_author=author_user_id;idx_announcements_feed=course_id,visibility,published_at,id;idx_materials_visible=module_id,visibility,position;idx_modules_visible=course_id,visibility,position;uq_materials_position=module_id,position;uq_modules_position=course_id,position" \
+        "SELECT GROUP_CONCAT(entry ORDER BY entry SEPARATOR ';') FROM (SELECT CONCAT(index_name, '=', GROUP_CONCAT(column_name ORDER BY seq_in_index)) AS entry FROM information_schema.statistics WHERE table_schema = DATABASE() AND table_name IN ('course_modules', 'course_materials', 'course_announcements') AND index_name <> 'PRIMARY' GROUP BY index_name) AS indexes;"
+
     # One role per user and course: the primary key is exactly (course_id, user_id).
     assert_scalar \
         "course membership key and index columns" \
@@ -126,6 +134,85 @@ assert_schema_contract() {
         "course membership role default" \
         "NULL" \
         "SELECT COALESCE(column_default, 'NULL') FROM information_schema.columns WHERE table_schema = DATABASE() AND table_name = 'course_memberships' AND column_name = 'role';"
+}
+
+assert_content_contract() {
+    # Dedicated parents without unrelated references, so only the content FKs
+    # can prevent deletion. The second course also reuses position zero.
+    local course="UNHEX('00000000000070008000000000000081')"
+    local other="UNHEX('00000000000070008000000000000082')"
+    local author="UNHEX('00000000000070008000000000000083')"
+    local first="UNHEX('00000000000070008000000000000084')"
+    local second="UNHEX('00000000000070008000000000000085')"
+    local missing="UNHEX('00000000000070008000000000000099')"
+    mysql_query "
+        INSERT INTO users (id, display_name, email, normalized_email)
+            VALUES ($author, 'Author', 'author@example.com', 'author@example.com');
+        INSERT INTO courses (id, owner_user_id, title, description) VALUES
+            ($course, UNHEX('00000000000070008000000000000002'), 'One', ''),
+            ($other, UNHEX('00000000000070008000000000000002'), 'Two', '');
+        INSERT INTO course_modules (id, course_id, title, position) VALUES
+            ($second, $course, 'Second', 5), ($first, $course, 'First', 0),
+            (UUID_TO_BIN(UUID()), $other, 'Other', 0);
+        INSERT INTO course_materials (id, module_id, title, position, material_type, body, link_url, file_id) VALUES
+            (UUID_TO_BIN(UUID()), $first, 'Link', 4, 'LINK', NULL, 'https://example.org/', NULL),
+            (UUID_TO_BIN(UUID()), $first, 'Text', 0, 'TEXT', 'Some text', NULL, NULL),
+            (UUID_TO_BIN(UUID()), $second, 'File', 0, 'FILE', NULL, NULL, UUID_TO_BIN(UUID()));
+        INSERT INTO course_announcements (id, course_id, author_user_id, title, body)
+            VALUES (UUID_TO_BIN(UUID()), $course, $author, 'News', 'Message');
+    "
+    assert_scalar "module ordering" "First,Second" \
+        "SELECT GROUP_CONCAT(title ORDER BY position) FROM course_modules WHERE course_id = $course;"
+    assert_scalar "material ordering" "Text,Link" \
+        "SELECT GROUP_CONCAT(title ORDER BY position) FROM course_materials WHERE module_id = $first;"
+    assert_scalar "default draft visibility" "DRAFT:DRAFT:DRAFT" \
+        "SELECT CONCAT_WS(':', m.visibility, t.visibility, a.visibility) FROM course_modules m JOIN course_materials t ON t.module_id=m.id JOIN course_announcements a ON a.course_id=m.course_id WHERE m.id=$first AND t.position=0;"
+
+    local modules="UPDATE course_modules SET"
+    local materials="UPDATE course_materials SET"
+    local posts="UPDATE course_announcements SET"
+    local text_row="WHERE module_id=$first AND position=0"
+    expect_rejected "duplicate module position" "$modules position=5 WHERE id=$first;"
+    expect_rejected "duplicate material position" "$materials position=4 $text_row;"
+    expect_rejected "negative module position" "$modules position=-1 WHERE id=$first;"
+    expect_rejected "negative material position" "$materials position=-1 $text_row;"
+    expect_rejected "unknown module course" "$modules course_id=$missing WHERE id=$first;"
+    expect_rejected "unknown material parent" "$materials module_id=$missing $text_row;"
+    expect_rejected "unknown announcement course" "$posts course_id=$missing WHERE course_id=$course;"
+    expect_rejected "unknown author" "$posts author_user_id=$missing WHERE course_id=$course;"
+    expect_rejected "invalid module visibility" "$modules visibility='draft' WHERE id=$first;"
+    expect_rejected "invalid material visibility" "$materials visibility='PRIVATE' $text_row;"
+    expect_rejected "invalid announcement visibility" "$posts visibility='OTHER' WHERE course_id=$course;"
+    expect_rejected "blank module title" "$modules title='  ' WHERE id=$first;"
+    expect_rejected "oversized title" "$materials title=REPEAT('a',201) $text_row;"
+    expect_rejected "blank announcement title" "$posts title=' ' WHERE course_id=$course;"
+    expect_rejected "blank announcement body" "$posts body=CHAR(9) WHERE course_id=$course;"
+    expect_rejected "oversized announcement" "$posts body=REPEAT('x',10001) WHERE course_id=$course;"
+    expect_rejected "draft with a publication timestamp" "$posts published_at=UTC_TIMESTAMP(6) WHERE course_id=$course;"
+    expect_rejected "published without a timestamp" "$posts visibility='PUBLISHED' WHERE course_id=$course;"
+    expect_rejected "unknown material type" "$materials material_type='OTHER' $text_row;"
+    expect_rejected "missing text" "$materials body=NULL $text_row;"
+    expect_rejected "blank text" "$materials body='  ' $text_row;"
+    expect_rejected "oversized text" "$materials body=REPEAT('x',10001) $text_row;"
+    expect_rejected "mixed text and file" "$materials file_id=$author $text_row;"
+    expect_rejected "mixed text and link" "$materials body='Text' WHERE module_id=$first AND position=4;"
+    expect_rejected "unsafe link" "$materials link_url='javascript:alert(1)' WHERE module_id=$first AND position=4;"
+    expect_rejected "missing link" "$materials link_url=NULL WHERE module_id=$first AND position=4;"
+    expect_rejected "missing file" "$materials file_id=NULL WHERE module_id=$second;"
+    expect_rejected "publishing a file" "$materials visibility='PUBLISHED' WHERE module_id=$second;"
+    expect_rejected "deleting a populated module" "DELETE FROM course_modules WHERE id=$first;"
+    expect_rejected "deleting a course with only modules" "DELETE FROM courses WHERE id=$other;"
+    expect_rejected "deleting a referenced author" "DELETE FROM users WHERE id=$author;"
+    mysql_query "
+        UPDATE users SET account_status='DELETED', deletion_requested_at=UTC_TIMESTAMP(6), deleted_at=UTC_TIMESTAMP(6),
+            email=NULL, normalized_email=NULL, display_name='Deleted user' WHERE id=$author;
+        DELETE FROM course_materials WHERE module_id IN ($first, $second);
+        DELETE FROM course_modules WHERE course_id=$course;
+    "
+    assert_scalar "post retained after author anonymization and module removal" "1" \
+        "SELECT COUNT(*) FROM course_announcements WHERE author_user_id=$author AND course_id=$course;"
+    expect_rejected "deleting a course with only announcements" "DELETE FROM courses WHERE id=$course;"
+    mysql_query "DELETE FROM course_announcements WHERE course_id=$course; DELETE FROM courses WHERE id=$course;"
 }
 
 assert_data_contract() {
@@ -531,6 +618,7 @@ assert_data_contract() {
         "auth rows left after purging an unreferenced user" \
         "0:0" \
         "SELECT CONCAT((SELECT COUNT(*) FROM local_credentials WHERE user_id = UNHEX('0000000000007000800000000000000B')), ':', (SELECT COUNT(*) FROM external_identities WHERE user_id = UNHEX('0000000000007000800000000000000B')));"
+    assert_content_contract
 }
 
 echo "Applying migrations to a clean database."
@@ -546,7 +634,7 @@ assert_data_contract
 
 echo "Rolling back the instructor role demotes instructors instead of failing."
 mysql_query "UPDATE users SET role = 'INSTRUCTOR' WHERE id = UNHEX('00000000000070008000000000000001');"
-INSTRUCTOR_MIGRATION_STEPS=3
+INSTRUCTOR_MIGRATION_STEPS=4
 cargo run --locked -p migration -- down --num "${INSTRUCTOR_MIGRATION_STEPS}"
 assert_scalar \
     "the role of an instructor after rolling back" \
