@@ -7,7 +7,7 @@ import type { Role, TokenResponse } from "@/lib/auth/types";
 import { navigation } from "@/lib/navigation";
 import { apiError, json, mockApi, noContent, type Handler } from "@/test/api-mock";
 
-import { AppShell, isActive, navItems } from "./app-shell";
+import { AppShell, activeHref, isActive, navItems } from "./app-shell";
 
 const router = { replace: vi.fn(), push: vi.fn(), prefetch: vi.fn() };
 let pathname = "/courses";
@@ -67,8 +67,8 @@ afterEach(() => {
 describe("navigation", () => {
   it.each<[Role, string[]]>([
     ["STUDENT", ["My Courses"]],
-    ["INSTRUCTOR", ["My Courses"]],
-    ["ADMIN", ["My Courses", "Administration"]],
+    ["INSTRUCTOR", ["My Courses", "New course"]],
+    ["ADMIN", ["My Courses", "New course", "Administration"]],
   ])("shows a %s only the sections they can use", async (role, labels) => {
     setup(() => json(200, tokens(role)));
     const nav = await screen.findByRole("navigation", { name: "Main" });
@@ -91,6 +91,20 @@ describe("navigation", () => {
       "aria-current",
     );
     expect(isActive("/coursework", "/courses")).toBe(false);
+  });
+
+  it("marks only the most specific section current", async () => {
+    pathname = "/courses/new";
+    setup(() => json(200, tokens("INSTRUCTOR")));
+    const nav = await screen.findByRole("navigation", { name: "Main" });
+    expect(within(nav).getByRole("link", { name: "New course" })).toHaveAttribute(
+      "aria-current",
+      "page",
+    );
+    expect(within(nav).getByRole("link", { name: "My Courses" })).not.toHaveAttribute(
+      "aria-current",
+    );
+    expect(activeHref("/account", navItems("STUDENT"))).toBeNull();
   });
 
   it("opens the mobile menu and closes it with Escape, returning focus", async () => {

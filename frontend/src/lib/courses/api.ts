@@ -99,3 +99,75 @@ export function listMyCourses(
 export function getCourse(accessToken: string, courseId: string): Promise<Course> {
   return apiRequest<Course>(`/api/courses/${encodeURIComponent(courseId)}`, { accessToken });
 }
+
+/** Body of {@link createCourse}. Omit `code` and `term` rather than sending blanks. */
+export interface CreateCourseRequest {
+  /** 1–200 characters after trimming. */
+  title: string;
+  /** 1–32 characters after trimming. */
+  code?: string;
+  /** 1–64 characters after trimming. */
+  term?: string;
+  /** At most 10 000 characters, stored as written. */
+  description: string;
+}
+
+/**
+ * `POST /api/courses`: creates a draft owned by the caller, who becomes its
+ * instructor. `403` unless the caller's current global role may create
+ * courses; `409 duplicate_course_code` for a code they already use that term.
+ */
+export function createCourse(accessToken: string, request: CreateCourseRequest): Promise<Course> {
+  return apiRequest<Course>("/api/courses", { method: "POST", accessToken, body: request });
+}
+
+/**
+ * Body of {@link updateCourse}: only the fields that changed, plus the version
+ * the edit is based on. `null` clears `code` or `term`.
+ */
+export interface UpdateCourseRequest {
+  version: number;
+  title?: string;
+  code?: string | null;
+  term?: string | null;
+  description?: string;
+}
+
+/**
+ * `PATCH /api/courses/{id}`. `409 stale_version` when someone else changed
+ * the course first, `409 course_archived` for an archived course, and
+ * `409 duplicate_course_code`.
+ */
+export function updateCourse(
+  accessToken: string,
+  courseId: string,
+  request: UpdateCourseRequest,
+): Promise<Course> {
+  return apiRequest<Course>(`/api/courses/${encodeURIComponent(courseId)}`, {
+    method: "PATCH",
+    accessToken,
+    body: request,
+  });
+}
+
+/**
+ * `POST /api/courses/{id}/publish`: publishes a draft, or restores an archived
+ * course. `409 invalid_transition` when it is already published.
+ */
+export function publishCourse(accessToken: string, courseId: string): Promise<Course> {
+  return apiRequest<Course>(`/api/courses/${encodeURIComponent(courseId)}/publish`, {
+    method: "POST",
+    accessToken,
+  });
+}
+
+/**
+ * `POST /api/courses/{id}/archive`: makes the course read-only and removes its
+ * join code; members keep access. `409 invalid_transition` when already archived.
+ */
+export function archiveCourse(accessToken: string, courseId: string): Promise<Course> {
+  return apiRequest<Course>(`/api/courses/${encodeURIComponent(courseId)}/archive`, {
+    method: "POST",
+    accessToken,
+  });
+}
