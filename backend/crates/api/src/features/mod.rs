@@ -6,6 +6,8 @@
 /// Authentication: signup, login, logout and the token, session and identity
 /// building blocks.
 pub(crate) mod auth;
+/// Ordered teaching materials and course announcements.
+pub(crate) mod content;
 /// Learning courses: the MySQL course and membership model, its transactional
 /// store, and catalogue read caching.
 pub(crate) mod courses;

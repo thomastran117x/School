@@ -653,7 +653,7 @@ The Compose OpenSearch service disables its security plugin for local developmen
 
 ## Migrations
 
-The migration crate owns the authoritative MySQL schema for users, local credentials, external identities, courses, and course memberships. Migrations never run implicitly during API startup; run them as an explicit release step before deploying application instances that depend on the new schema.
+The migration crate owns the authoritative MySQL schema for users, credentials, external identities, courses, memberships, join codes and [course content](#course-content-schema). Run migrations explicitly before deploying application instances that depend on the new schema. API startup never runs migrations.
 
 All primary and foreign keys use application-generated UUIDv7 values stored as `BINARY(16)`. Application timestamps are UTC `DATETIME(6)` values. The database enforces account roles and states, the course lifecycle, per-owner course code uniqueness, course roles, unique emails, one membership per user and course, and audit-preserving foreign keys. The identity tables are described in [Identity schema](#identity-schema), courses in [Course schema](#course-schema), and memberships in [Course membership schema](#course-membership-schema).
 
@@ -746,6 +746,24 @@ Indexes: `idx_courses_owner_status (owner_user_id, status, created_at)` serves "
 
 **Future extensions.** Application deadlines, seat capacity, and enrollment policy are intentionally absent from the initial LMS. If they are needed, add them through a forward migration, either as nullable columns or a separate enrollment-policy table, and do not revive the legacy application workflow.
 
+### Course content schema
+
+Migration `000011_create_course_content` adds three tables. Each row has a UUIDv7 primary key, a nonblank title of up to 200 characters, `visibility` (`DRAFT` by default or `PUBLISHED`), and database-maintained UTC `created_at` and `updated_at` timestamps. The SeaORM entities and scoped queries live in `crates/api/src/features/content/`. This migration adds no HTTP routes.
+
+| Table | Ownership and payload | Read order |
+| --- | --- | --- |
+| `course_modules` | `course_id` references the course | Ascending `position` within a course |
+| `course_materials` | `module_id` references the module. Each `material_type` selects exactly one payload below. | Ascending `position` within a module |
+| `course_announcements` | `course_id` references the course and `author_user_id` references the original user. A nonblank plain text `body` is required. | Descending `published_at`, then descending `id` for ties |
+
+**Ordering.** Positions start at zero, may have gaps and are unique per parent, including drafts. Each ordered table also indexes its parent ID, visibility and position. The feed index covers `(course_id, visibility, published_at, id)`.
+
+**Payloads.** `TEXT` uses `body` (nonblank, up to 10,000 characters, also the announcement limit). `LINK` uses `link_url` (absolute HTTP or HTTPS, up to 2,048 characters). Rust parses and normalizes the URL before storage. `FILE` uses an opaque binary UUID in `file_id`. All other payload columns must be NULL. A file reference is a draft placeholder only. Rust and MySQL block publication until a forward migration can link it to an authorized, clean file asset ([#107](https://github.com/thomastran117x/School/issues/107)). It grants no download rights.
+
+**Visibility.** Reads take [course access](#course-scoped-authorization) and recheck the account and applicable membership or administrator role in the same query as the content. Instructors and audited administrators can review drafts. Students see only published modules and independently published materials inside them. A published module with no visible materials remains in the list. Draft announcements have no publication time. Published announcements require a UTC publication time and appear to students only once that time arrives. Archived courses retain released history. Archiving a course that was never published exposes no content to students.
+
+**Retention.** All four foreign keys restrict deletes and ID changes. Move or remove materials explicitly before deleting a module. An author leaving the course or being anonymized leaves their posts intact. Authoring APIs must check instructor or audited manager authority and course writability when writing. These tables have no cascading path to submitted work or file assets. Rolling back this migration drops the three content tables and their data.
+
 ### Course join code schema
 
 `course_join_codes` holds the live join code of a course (see [Course API](#course-api)).
@@ -823,7 +841,7 @@ Prefer a forward corrective migration after a release has reached a shared envir
 
 Use `migration reset`, `migration refresh`, and `migration fresh` only against disposable local or CI databases. MySQL commits data-definition statements implicitly. If a migration fails, inspect `migration status` and the actual schema before retrying. Do not expect API restarts to repair the schema. For an ambiguous or destructive partial failure, stop deployment and restore the verified backup or ship a reviewed corrective migration.
 
-The migration contract test uses the isolated Compose database to exercise clean apply, idempotent reapply, constraints, index coverage, full rollback, and reapplication. `scripts/integration-test.sh` also runs the MySQL-backed course store tests, which cover transactional course creation, membership constraints, concurrent duplicate memberships, join codes, rosters, and ownership transfer racing member removal. It then runs the course workflow end to end (`features/courses/e2e_tests.rs`), which sends HTTP requests through the whole router on real MySQL and Redis with injected access tokens, and once more with `curl` against the running API:
+The migration contract test uses the isolated Compose database to exercise clean apply, idempotent reapply, constraints, index coverage, full rollback, and reapplication. `scripts/integration-test.sh` also runs the MySQL-backed course and content tests. These cover transactional creation, membership races, join codes, rosters, ownership transfer, content ordering, draft isolation, feed release times and access after a role change or removal. It then runs the course workflow end to end (`features/courses/e2e_tests.rs`) through the router on real MySQL and Redis with injected access tokens, and once more with `curl` against the running API. To run only the migration contract against an isolated disposable database, use the following command.
 
 ```bash
 bash scripts/test-migrations.sh
