@@ -106,6 +106,9 @@ describe("My Courses", () => {
     setup("STUDENT", () => json(200, page([])));
     expect(await screen.findByText("You haven't joined any courses yet.")).toBeInTheDocument();
     expect(screen.getByText(/Ask your instructor for a join code/)).toBeInTheDocument();
+    const joins = screen.getAllByRole("link", { name: "Join a course" });
+    expect(joins).toHaveLength(2);
+    for (const link of joins) expect(link).toHaveAttribute("href", "/courses/join");
     expect(screen.queryByRole("region", { name: "Teaching" })).not.toBeInTheDocument();
     expect(screen.queryByRole("link", { name: /Create/ })).not.toBeInTheDocument();
   });

@@ -1,24 +1,33 @@
 "use client";
 
+import Link from "next/link";
+import { useSearchParams } from "next/navigation";
+
 import { Alert } from "@/components/ui/alert";
+import { LINK_CLASS } from "@/lib/api/errors";
 import { formatDate } from "@/lib/format";
 
 import { useCourse } from "./course-workspace";
+import { LeaveCourse } from "./leave-course";
 
 /** Course areas, in the order students meet them; `segment` once a section is built. */
 const SECTIONS: { label: string; description: string; segment?: string }[] = [
   { label: "Modules", description: "Course materials, organized by week or topic." },
   { label: "Assignments", description: "Work to submit, with due dates and feedback." },
   { label: "Announcements", description: "Updates from your instructors." },
-  { label: "People", description: "Instructors and classmates in this course." },
+  { label: "People", description: "Instructors and classmates in this course.", segment: "people" },
 ];
 
 /** The course's front page: what it is, who teaches it, and where to go next. */
 export function CourseOverview() {
   const { course, preview } = useCourse();
+  // Set by the join page; the membership is confirmed by the course loading at all.
+  const joined = useSearchParams().get("joined");
 
   return (
     <div className="flex flex-col gap-8">
+      {joined === "new" ? <Alert tone="success" title="You've joined this course." /> : null}
+      {joined === "already" ? <Alert title="You're already a member of this course." /> : null}
       {course.status === "ARCHIVED" ? (
         <Alert title="This course is archived.">
           <p>
@@ -92,13 +101,26 @@ export function CourseOverview() {
               key={section.label}
               className="flex flex-col gap-1 rounded-lg border border-border bg-surface px-4 py-3"
             >
-              <span className="font-semibold text-foreground">{section.label}</span>
+              {section.segment ? (
+                <Link
+                  href={`/courses/${course.id}/${section.segment}`}
+                  className={`font-semibold ${LINK_CLASS}`}
+                >
+                  {section.label}
+                </Link>
+              ) : (
+                <span className="font-semibold text-foreground">{section.label}</span>
+              )}
               <span className="text-sm text-foreground-muted">{section.description}</span>
-              <span className="text-sm text-foreground-muted">Not available yet.</span>
+              {section.segment ? null : (
+                <span className="text-sm text-foreground-muted">Not available yet.</span>
+              )}
             </li>
           ))}
         </ul>
       </section>
+
+      {preview ? null : <LeaveCourse />}
     </div>
   );
 }
