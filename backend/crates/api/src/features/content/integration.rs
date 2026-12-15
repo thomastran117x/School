@@ -1,5 +1,7 @@
 //! Real MySQL coverage of content reads and changes after guard resolution.
 
+mod api;
+
 use std::{env, time::Duration};
 
 use sea_orm::{
@@ -11,8 +13,8 @@ use sea_orm::{
 
 use super::{
     models::{
-        ContentError, ContentVisibility::Published, MaterialPayload, draft_announcement,
-        draft_material, draft_module,
+        ContentVisibility::Published, MaterialPayload, draft_announcement, draft_material,
+        draft_module,
     },
     store::{announcements, modules},
 };
@@ -118,32 +120,55 @@ async fn hierarchy_filters_both_levels_and_retains_empty_modules_and_archived_hi
                     .insert(db)
                     .await?;
                 let first = released_module(db, course.id, 0).await?;
-                let file = draft_material(empty, "File", 0, MaterialPayload::File(Uuid::now_v7()))
-                    .unwrap()
-                    .insert(db)
-                    .await?;
-                assert_eq!(file.publish().unwrap_err(), ContentError::FilePublication);
-                draft_material(first, "Draft", 2, MaterialPayload::Text("Secret".into()))
-                    .unwrap()
-                    .insert(db)
-                    .await?;
+                let file = draft_material(
+                    empty,
+                    "File",
+                    0,
+                    MaterialPayload::File {
+                        file_id: Uuid::now_v7(),
+                    },
+                )
+                .unwrap()
+                .insert(db)
+                .await?;
+                assert_eq!(file.file_course_id, None);
+                draft_material(
+                    first,
+                    "Draft",
+                    2,
+                    MaterialPayload::Text {
+                        body: "Secret".into(),
+                    },
+                )
+                .unwrap()
+                .insert(db)
+                .await?;
                 for (parent, position, payload) in [
                     (
                         first,
                         7,
-                        MaterialPayload::Link("https://example.org".into()),
+                        MaterialPayload::Link {
+                            link_url: "https://example.org".into(),
+                        },
                     ),
-                    (hidden.id, 0, MaterialPayload::Text("Hidden parent".into())),
-                    (first, 0, MaterialPayload::Text("Visible".into())),
+                    (
+                        hidden.id,
+                        0,
+                        MaterialPayload::Text {
+                            body: "Hidden parent".into(),
+                        },
+                    ),
+                    (
+                        first,
+                        0,
+                        MaterialPayload::Text {
+                            body: "Visible".into(),
+                        },
+                    ),
                 ] {
-                    draft_material(parent, "Lesson", position, payload)
-                        .unwrap()
-                        .insert(db)
-                        .await?
-                        .publish()
-                        .unwrap()
-                        .update(db)
-                        .await?;
+                    let mut lesson = draft_material(parent, "Lesson", position, payload).unwrap();
+                    lesson.visibility = Set(Published);
+                    lesson.insert(db).await?;
                 }
                 let live = store::change_status(db, course.id, CourseStatus::Published)
                     .await?

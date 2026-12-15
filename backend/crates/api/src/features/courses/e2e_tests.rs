@@ -52,16 +52,16 @@ use crate::{
 const HASH: &str = "$argon2id$v=19$m=19456,t=2,p=1$c2FsdHNhbHQ$aGFzaGhhc2hoYXNo";
 
 /// The application on real datastores, plus direct access for fixtures.
-struct World {
+pub(crate) struct World {
     state: AppState,
     identities: MySqlIdentityStore,
-    database: DatabaseClient,
-    admin: Uuid,
+    pub(crate) database: DatabaseClient,
+    pub(crate) admin: Uuid,
 }
 
 impl World {
     /// Builds the application with `join_burst` join attempts per user.
-    async fn new(join_burst: u32) -> Self {
+    pub(crate) async fn new(join_burst: u32) -> Self {
         let database = DatabaseClient::initialize(&DatabaseSettings {
             url: env::var("DATABASE_URL").expect("integration DATABASE_URL should be set"),
             min_connections: 0,
@@ -90,6 +90,9 @@ impl World {
             Arc::new(identities.clone()),
             Arc::new(FakeStepUps::default()),
             Arc::new(FakeSessions::default()),
+        ));
+        state.content = Arc::new(crate::features::content::service::DefaultContentService(
+            database.clone(),
         ));
         state.courses = Arc::new(DefaultCourseService::new(
             database.clone(),
@@ -140,7 +143,7 @@ impl World {
     }
 
     /// Creates a verified account, which is globally a `STUDENT`.
-    async fn student(&self) -> Uuid {
+    pub(crate) async fn student(&self) -> Uuid {
         let email = format!("e2e-{}@example.com", Uuid::now_v7().simple());
         let email = EmailAddress::parse(&email).expect("generated email is valid");
         let outcome = self
@@ -159,7 +162,7 @@ impl World {
     }
 
     /// Creates a verified account with the global instructor role.
-    async fn instructor(&self) -> Uuid {
+    pub(crate) async fn instructor(&self) -> Uuid {
         let id = self.student().await;
         let outcome = self.identities.set_instructor(self.admin, id, true).await;
         assert_eq!(outcome, Ok(InstructorOutcome::Changed));
@@ -167,7 +170,7 @@ impl World {
     }
 
     /// Sends one request as `user` and returns the status and JSON body.
-    async fn call(
+    pub(crate) async fn call(
         &self,
         method: Method,
         path: &str,
@@ -194,11 +197,11 @@ impl World {
             .token
     }
 
-    async fn get(&self, path: &str, user: Uuid) -> (StatusCode, Value) {
+    pub(crate) async fn get(&self, path: &str, user: Uuid) -> (StatusCode, Value) {
         self.call(Method::GET, path, user, None).await
     }
 
-    async fn post(&self, path: &str, user: Uuid, body: Value) -> (StatusCode, Value) {
+    pub(crate) async fn post(&self, path: &str, user: Uuid, body: Value) -> (StatusCode, Value) {
         self.call(Method::POST, path, user, Some(body)).await
     }
 
@@ -208,7 +211,7 @@ impl World {
     }
 
     /// Creates a course through the API and publishes it.
-    async fn published_course(&self, owner: Uuid) -> String {
+    pub(crate) async fn published_course(&self, owner: Uuid) -> String {
         let (status, body) = self
             .post("/api/courses", owner, json!({"title": "Algorithms"}))
             .await;

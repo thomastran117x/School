@@ -20,6 +20,8 @@ pub struct Model {
     pub position: u32,
     /// Publication state.
     pub visibility: ContentVisibility,
+    /// Revision of the item, independent of sibling order.
+    pub version: u32,
     /// Creation time in UTC.
     pub created_at: DateTime,
     /// Last modification in UTC.

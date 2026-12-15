@@ -25,8 +25,12 @@ pub struct Model {
     pub body: Option<String>,
     /// Absolute HTTP(S) URL for a link.
     pub link_url: Option<String>,
-    /// Opaque draft reference pending file asset support.
+    /// Opaque asset ID, potentially a legacy placeholder when unbound.
     pub file_id: Option<Uuid>,
+    /// Verified binding to the parent module and asset in this course.
+    pub file_course_id: Option<Uuid>,
+    /// Revision of the item, independent of sibling order.
+    pub version: u32,
     /// Creation time in UTC.
     pub created_at: DateTime,
     /// Last modification in UTC.

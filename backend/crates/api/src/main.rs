@@ -211,6 +211,9 @@ async fn serve(settings: config::Settings) -> anyhow::Result<()> {
     }
     let state = AppState::from_parts(AppStateParts {
         config: Arc::new(settings.clone()),
+        content: Arc::new(features::content::service::DefaultContentService(
+            database.clone(),
+        )),
         database,
         redis,
         opensearch,

@@ -82,7 +82,10 @@ impl CourseAccess {
     ///
     /// [`AppError::NotFound`] when the course does not exist or the account may
     /// not know that it does.
-    fn resolve(account: UserAccount, record: Option<CourseRecord>) -> Result<Self, AppError> {
+    pub(crate) fn resolve(
+        account: UserAccount,
+        record: Option<CourseRecord>,
+    ) -> Result<Self, AppError> {
         let CourseRecord { course, role } = record.ok_or(AppError::NotFound)?;
         let visible_to_member = match role {
             Some(CourseRole::Instructor) => true,

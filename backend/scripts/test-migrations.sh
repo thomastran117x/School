@@ -54,12 +54,12 @@ expect_rejected() {
     fi
 }
 
-DOMAIN_TABLES="'users', 'local_credentials', 'external_identities', 'courses', 'course_memberships', 'account_role_changes', 'course_join_codes', 'course_modules', 'course_materials', 'course_announcements'"
+DOMAIN_TABLES="'users', 'local_credentials', 'external_identities', 'courses', 'course_memberships', 'account_role_changes', 'course_join_codes', 'course_modules', 'course_materials', 'course_announcements', 'file_assets'"
 
 assert_schema_contract() {
     assert_scalar \
         "the number of domain tables" \
-        "10" \
+        "11" \
         "SELECT COUNT(*) FROM information_schema.tables WHERE table_schema = DATABASE() AND table_name IN (${DOMAIN_TABLES});"
 
     assert_scalar \
@@ -99,7 +99,7 @@ assert_schema_contract() {
 
     assert_scalar \
         "all foreign keys" \
-        "13" \
+        "17" \
         "SELECT COUNT(*) FROM information_schema.referential_constraints WHERE constraint_schema = DATABASE();"
 
     assert_scalar \
@@ -119,10 +119,10 @@ assert_schema_contract() {
 
     assert_scalar "content UUIDs and references" "8" \
         "SELECT COUNT(*) FROM information_schema.columns WHERE table_schema = DATABASE() AND column_type = 'binary(16)' AND CONCAT(table_name, '.', column_name) IN ('course_modules.id', 'course_modules.course_id', 'course_materials.id', 'course_materials.module_id', 'course_materials.file_id', 'course_announcements.id', 'course_announcements.course_id', 'course_announcements.author_user_id');"
-    assert_scalar "restrictive content foreign keys" "4" \
-        "SELECT COUNT(*) FROM information_schema.referential_constraints WHERE constraint_schema = DATABASE() AND constraint_name IN ('fk_modules_course', 'fk_materials_module', 'fk_announcements_course', 'fk_announcements_author') AND update_rule = 'RESTRICT' AND delete_rule = 'RESTRICT';"
+    assert_scalar "restrictive content foreign keys" "8" \
+        "SELECT COUNT(*) FROM information_schema.referential_constraints WHERE constraint_schema = DATABASE() AND constraint_name IN ('fk_modules_course', 'fk_materials_module', 'fk_announcements_course', 'fk_announcements_author', 'fk_assets_owner', 'fk_assets_course', 'fk_materials_asset', 'fk_materials_scope') AND update_rule = 'RESTRICT' AND delete_rule = 'RESTRICT';"
     assert_scalar "ordered content indexes" \
-        "idx_announcements_author=author_user_id;idx_announcements_feed=course_id,visibility,published_at,id;idx_materials_visible=module_id,visibility,position;idx_modules_visible=course_id,visibility,position;uq_materials_position=module_id,position;uq_modules_position=course_id,position" \
+        "idx_announcements_author=author_user_id;idx_announcements_feed=course_id,visibility,published_at,id;idx_materials_asset=file_course_id,file_id;idx_materials_scope=file_course_id,module_id;idx_materials_visible=module_id,visibility,position;idx_modules_visible=course_id,visibility,position;uq_materials_position=module_id,position;uq_modules_position=course_id,position;uq_modules_scope=course_id,id" \
         "SELECT GROUP_CONCAT(entry ORDER BY entry SEPARATOR ';') FROM (SELECT CONCAT(index_name, '=', GROUP_CONCAT(column_name ORDER BY seq_in_index)) AS entry FROM information_schema.statistics WHERE table_schema = DATABASE() AND table_name IN ('course_modules', 'course_materials', 'course_announcements') AND index_name <> 'PRIMARY' GROUP BY index_name) AS indexes;"
 
     # One role per user and course: the primary key is exactly (course_id, user_id).
@@ -200,6 +200,15 @@ assert_content_contract() {
     expect_rejected "missing link" "$materials link_url=NULL WHERE module_id=$first AND position=4;"
     expect_rejected "missing file" "$materials file_id=NULL WHERE module_id=$second;"
     expect_rejected "publishing a file" "$materials visibility='PUBLISHED' WHERE module_id=$second;"
+    mysql_query "INSERT INTO file_assets (id, course_id, owner_user_id, purpose, display_name, private_object_key)
+        VALUES ($author, $course, $author, 'COURSE_MATERIAL', 'Notes', 'private-one'),
+               ($other, $other, $author, 'COURSE_MATERIAL', 'Other', 'private-two');"
+    expect_rejected "clean without verified metadata" "UPDATE file_assets SET status='CLEAN' WHERE id=$author;"
+    expect_rejected "cross-course file" "$materials file_course_id=$course, file_id=$other WHERE module_id=$second;"
+    expect_rejected "wrong module scope" "$materials file_course_id=$other, file_id=$other WHERE module_id=$second;"
+    mysql_query "UPDATE file_assets SET status='CLEAN',size_bytes=1,sha256=UNHEX(SHA2('a',256)),detected_mime='text/plain' WHERE id=$author;
+        $materials file_course_id=$course, file_id=$author, visibility='PUBLISHED' WHERE module_id=$second;"
+    expect_rejected "deleting an attached file" "DELETE FROM file_assets WHERE id=$author;"
     expect_rejected "deleting a populated module" "DELETE FROM course_modules WHERE id=$first;"
     expect_rejected "deleting a course with only modules" "DELETE FROM courses WHERE id=$other;"
     expect_rejected "deleting a referenced author" "DELETE FROM users WHERE id=$author;"
@@ -207,6 +216,7 @@ assert_content_contract() {
         UPDATE users SET account_status='DELETED', deletion_requested_at=UTC_TIMESTAMP(6), deleted_at=UTC_TIMESTAMP(6),
             email=NULL, normalized_email=NULL, display_name='Deleted user' WHERE id=$author;
         DELETE FROM course_materials WHERE module_id IN ($first, $second);
+        DELETE FROM file_assets WHERE owner_user_id=$author;
         DELETE FROM course_modules WHERE course_id=$course;
     "
     assert_scalar "post retained after author anonymization and module removal" "1" \
@@ -625,6 +635,20 @@ echo "Applying migrations to a clean database."
 cargo run --locked -p migration -- up
 cargo run --locked -p migration -- status
 
+echo "Checking upgrade with a legacy file draft."
+cargo run --locked -p migration -- down --num 1
+mysql_query "SET @id=UUID_TO_BIN(UUID());
+    INSERT INTO users (id,display_name,email,normalized_email) VALUES (@id,'Legacy','legacy@example.com','legacy@example.com');
+    INSERT INTO courses (id,owner_user_id,title,description) VALUES (@id,@id,'Legacy','');
+    INSERT INTO course_modules (id,course_id,title,position) VALUES (@id,@id,'Legacy',0);
+    INSERT INTO course_materials (id,module_id,title,position,material_type,file_id) VALUES (@id,@id,'Legacy',0,'FILE',@id);"
+cargo run --locked -p migration -- up
+assert_scalar "unbound legacy draft" "1" "SELECT COUNT(*) FROM course_materials WHERE file_id=id AND file_course_id IS NULL AND visibility='DRAFT' AND version=0;"
+expect_rejected "publishing a placeholder after upgrade" "UPDATE course_materials SET visibility='PUBLISHED' WHERE file_id=id;"
+mysql_query "SET @id=(SELECT id FROM users WHERE email='legacy@example.com');
+    DELETE FROM course_materials WHERE id=@id; DELETE FROM course_modules WHERE id=@id;
+    DELETE FROM courses WHERE id=@id; DELETE FROM users WHERE id=@id;"
+
 echo "Confirming that reapplying migrations is a no-op."
 cargo run --locked -p migration -- up
 
@@ -634,7 +658,7 @@ assert_data_contract
 
 echo "Rolling back the instructor role demotes instructors instead of failing."
 mysql_query "UPDATE users SET role = 'INSTRUCTOR' WHERE id = UNHEX('00000000000070008000000000000001');"
-INSTRUCTOR_MIGRATION_STEPS=4
+INSTRUCTOR_MIGRATION_STEPS=5
 cargo run --locked -p migration -- down --num "${INSTRUCTOR_MIGRATION_STEPS}"
 assert_scalar \
     "the role of an instructor after rolling back" \
