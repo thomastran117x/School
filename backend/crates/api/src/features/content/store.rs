@@ -8,7 +8,7 @@ use sea_orm::{
 };
 
 use super::{
-    entities::{announcement, material, module},
+    entities::{announcement, asset, material, module},
     models::{ContentVisibility, MaterialType},
 };
 use crate::{
@@ -69,10 +69,24 @@ pub async fn modules(
     let mut children = module::Relation::Materials.def();
     if !manager {
         modules = modules.filter(module::Column::Visibility.eq(ContentVisibility::Published));
-        children = children.on_condition(|_, child| {
+        let course_id = access.course().id;
+        children = children.on_condition(move |_, child| {
             Expr::col((child.clone(), material::Column::Visibility))
                 .eq(ContentVisibility::Published)
-                .and(Expr::col((child, material::Column::MaterialType)).ne(MaterialType::File))
+                .and(
+                    Expr::col((child.clone(), material::Column::MaterialType))
+                        .ne(MaterialType::File)
+                        .or(Expr::col((child.clone(), material::Column::FileCourseId))
+                            .eq(course_id)
+                            .and(
+                                Expr::col((child, material::Column::FileId)).in_subquery(
+                                    asset::eligible(course_id)
+                                        .select_only()
+                                        .column(asset::Column::Id)
+                                        .into_query(),
+                                ),
+                            )),
+                )
                 .into_condition()
         });
     }
@@ -86,6 +100,7 @@ pub async fn modules(
 
 /// Read the feed newest first, breaking timestamp ties by ID. Managers can
 /// preview unreleased posts, with undated drafts following dated posts.
+#[cfg_attr(not(test), allow(dead_code))] // The announcement feed follows in #95.
 pub async fn announcements(
     db: &DatabaseClient,
     access: &CourseAccess,

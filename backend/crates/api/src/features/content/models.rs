@@ -1,13 +1,15 @@
 //! Draft construction and the values persisted in the content tables.
 
-use sea_orm::{ActiveValue::Set, IntoActiveModel, entity::prelude::*};
+use sea_orm::{ActiveValue::Set, entity::prelude::*};
+use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use url::Url;
 
 use super::entities::{announcement, material, module};
 
 /// Visibility of one item, subject to its ancestors' visibility.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, EnumIter, DeriveActiveEnum)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, EnumIter, DeriveActiveEnum, Serialize, Deserialize)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
 #[sea_orm(rs_type = "String", db_type = "String(StringLen::N(16))")]
 pub enum ContentVisibility {
     /// Only instructors and audited administrators can read this item.
@@ -19,7 +21,8 @@ pub enum ContentVisibility {
 }
 
 /// Discriminator of a stored material payload.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, EnumIter, DeriveActiveEnum)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, EnumIter, DeriveActiveEnum, Serialize, Deserialize)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
 #[sea_orm(rs_type = "String", db_type = "String(StringLen::N(16))")]
 pub enum MaterialType {
     /// Plain text.
@@ -34,13 +37,28 @@ pub enum MaterialType {
 }
 
 /// Exactly one input per material.
+#[derive(Deserialize, Serialize)]
+#[serde(
+    tag = "material_type",
+    rename_all = "SCREAMING_SNAKE_CASE",
+    deny_unknown_fields
+)]
 pub enum MaterialPayload {
     /// Plain text, preserving line breaks.
-    Text(String),
+    Text {
+        /// Plain text content.
+        body: String,
+    },
     /// Absolute HTTP or HTTPS URL.
-    Link(String),
-    /// Opaque asset ID. No download or publication until #107.
-    File(Uuid),
+    Link {
+        /// Absolute web URL.
+        link_url: String,
+    },
+    /// Opaque asset ID. The write transaction must verify and bind the asset.
+    File {
+        /// Private asset identifier.
+        file_id: Uuid,
+    },
 }
 
 /// Input rejected before writing course content.
@@ -55,13 +73,10 @@ pub enum ContentError {
     /// Link cannot be stored as an absolute web URL.
     #[error("link must be an absolute HTTP or HTTPS URL of at most 2048 characters")]
     Link,
-    /// A file cannot yet be published safely.
-    #[error("file materials must remain drafts")]
-    FilePublication,
 }
 
 /// Trim titles and count Unicode characters as MySQL does.
-fn title(input: &str) -> Result<String, ContentError> {
+pub(super) fn title(input: &str) -> Result<String, ContentError> {
     let value = input.trim();
     if value.is_empty() || value.chars().count() > 200 || value.chars().any(char::is_control) {
         return Err(ContentError::Title);
@@ -118,39 +133,40 @@ pub fn draft_material(
     position: u32,
     payload: MaterialPayload,
 ) -> Result<material::ActiveModel, ContentError> {
-    let (kind, text, link, file) = match payload {
-        MaterialPayload::Text(text) => (MaterialType::Text, Some(body(text)?), None, None),
-        MaterialPayload::Link(url) => (MaterialType::Link, None, Some(web_link(&url)?), None),
-        MaterialPayload::File(id) => (MaterialType::File, None, None, Some(id)),
-    };
-    Ok(material::ActiveModel {
+    let mut row = material::ActiveModel {
         id: Set(Uuid::now_v7()),
         module_id: Set(module_id),
         title: Set(title(name)?),
         position: Set(position),
         visibility: Set(ContentVisibility::Draft),
-        material_type: Set(kind),
-        body: Set(text),
-        link_url: Set(link),
-        file_id: Set(file),
         ..Default::default()
-    })
+    };
+    set_payload(&mut row, payload)?;
+    Ok(row)
 }
 
-/// Prevent publishing a placeholder file, even before MySQL checks the row.
-impl material::Model {
-    /// Prepare a publication update for a validated non-file material.
-    pub fn publish(self) -> Result<material::ActiveModel, ContentError> {
-        if self.material_type == MaterialType::File {
-            return Err(ContentError::FilePublication);
+/// Replace the entire payload so switching types never preserves old data.
+pub(super) fn set_payload(
+    row: &mut material::ActiveModel,
+    payload: MaterialPayload,
+) -> Result<(), ContentError> {
+    let (kind, text, link, file) = match payload {
+        MaterialPayload::Text { body: text } => (MaterialType::Text, Some(body(text)?), None, None),
+        MaterialPayload::Link { link_url: url } => {
+            (MaterialType::Link, None, Some(web_link(&url)?), None)
         }
-        let mut update = self.into_active_model();
-        update.visibility = Set(ContentVisibility::Published);
-        Ok(update)
-    }
+        MaterialPayload::File { file_id: id } => (MaterialType::File, None, None, Some(id)),
+    };
+    row.material_type = Set(kind);
+    row.body = Set(text);
+    row.link_url = Set(link);
+    row.file_id = Set(file);
+    row.file_course_id = Set(None);
+    Ok(())
 }
 
 /// Construct an unpublished announcement attributed to the acting user.
+#[cfg_attr(not(test), allow(dead_code))] // Announcement authoring follows in #95.
 pub fn draft_announcement(
     course_id: Uuid,
     author_user_id: Uuid,
@@ -190,8 +206,15 @@ mod tests {
         let post = draft_announcement(id, id, "News", text.clone()).unwrap();
         assert_eq!(post.body, Set(text));
         assert_eq!(post.published_at, Set(None));
-        let draft =
-            draft_material(id, "Text", 0, MaterialPayload::Text("é".repeat(10_000))).unwrap();
+        let draft = draft_material(
+            id,
+            "Text",
+            0,
+            MaterialPayload::Text {
+                body: "é".repeat(10_000),
+            },
+        )
+        .unwrap();
         assert_eq!(draft.material_type, Set(MaterialType::Text));
         assert_eq!((draft.link_url, draft.file_id), (Set(None), Set(None)));
     }

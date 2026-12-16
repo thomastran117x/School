@@ -24,6 +24,7 @@ use crate::{
             access_token::AccessTokenService, oidc::OidcService, recovery::RecoveryService,
             refresh_store::RefreshSessionStore, service::AuthService, step_up::StepUpService,
         },
+        content::service::ContentService,
         courses::{cache::CourseCache, service::CourseService},
         health::HealthService,
         users::service::UserService,
@@ -66,6 +67,8 @@ pub struct AppState {
     pub(crate) users: Arc<dyn UserService>,
     /// Course use cases, also used by the course guard.
     pub(crate) courses: Arc<dyn CourseService>,
+    /// Module and material use cases.
+    pub(crate) content: Arc<dyn ContentService>,
     /// Fail-open Redis cache for course catalogue reads. The course service holds
     /// its own handle for invalidation.
     #[allow(dead_code)] // Read by the upcoming course search feature.
@@ -106,6 +109,8 @@ pub(crate) struct AppStateParts {
     pub(crate) users: Arc<dyn UserService>,
     /// Course service implementation.
     pub(crate) courses: Arc<dyn CourseService>,
+    /// Module and material use cases.
+    pub(crate) content: Arc<dyn ContentService>,
     /// Course catalogue cache.
     pub(crate) course_cache: Arc<CourseCache>,
     /// Prometheus metrics recorder.
@@ -131,6 +136,7 @@ impl AppState {
             step_up: parts.step_up,
             users: parts.users,
             courses: parts.courses,
+            content: parts.content,
             course_cache: parts.course_cache,
             metrics: parts.metrics,
             rate_limiter: parts.rate_limiter,
@@ -316,6 +322,9 @@ pub(crate) mod test_support {
         );
         AppState::from_parts(AppStateParts {
             config: Arc::new(settings),
+            content: Arc::new(crate::features::content::service::DefaultContentService(
+                database.clone(),
+            )),
             database,
             redis,
             opensearch,

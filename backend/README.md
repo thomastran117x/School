@@ -537,6 +537,52 @@ Joining emits `course_joined` or `join_code_rejected` audit events, and managing
 
 Each successful course change emits an `audit` log event (`course_created`, `course_updated`, `course_published`, `course_archived`) with the caller and course ids, and invalidates the [course catalogue cache](#course-catalogue-cache).
 
+### Modules and materials
+
+All requests use a bearer token. The server resolves a material collection's course from its module ID. Only a current course `INSTRUCTOR` may write, including when the caller is a global administrator. Audited administrators may read drafts. Archiving freezes all edits and keeps previously released history readable. An archived course that was never published has no student-visible content.
+
+| Method | Collection | Result |
+| --- | --- | --- |
+| GET | `/api/courses/{course_id}/modules` | `200` with `{"modules":[...]}` |
+| POST | `/api/courses/{course_id}/modules` | Append a draft module, return `201` with the item |
+| POST | `/api/modules/{module_id}/materials` | Append a draft material, return `201` with the item |
+| PATCH | Either collection | Edit one item or reorder siblings, return `200` |
+| DELETE | Either collection with `?id={item_id}&version={version}` | Delete the item, return `204` |
+
+**Reading.** Each module has `id`, `title`, `position`, `visibility`, UTC RFC 3339 `created_at` and `updated_at`, and an ordered `materials` array. Materials have the same item fields and a `payload` instead of children. Students see only published modules and their published, available materials. Empty published modules remain visible. Student positions start at zero with no gaps. Instructors also receive each item's `version`, a root `order_token` for modules and an `order_token` on each module for its materials. JSON responses use `Cache-Control: no-store`.
+
+**Creating.** Send `{"title":"Week 1"}` for a module. A material also requires exactly one typed payload. Examples follow.
+
+```json
+{"title":"Notes","payload":{"material_type":"TEXT","body":"Read chapters 1 and 2."}}
+```
+
+```json
+{"title":"Reference","payload":{"material_type":"LINK","link_url":"https://example.org/guide"}}
+```
+
+```json
+{"title":"Slides","payload":{"material_type":"FILE","file_id":"019b32bc-6db4-7000-8000-000000000001"}}
+```
+
+The server chooses IDs and positions. Titles must contain 1–200 characters after trimming and no control characters. Text preserves formatting and requires nonblank content of at most 10,000 characters. Links must be absolute HTTP(S) URLs within 2,048 characters after normalization.
+
+**Editing and publishing.** PATCH accepts the item's `id`, its current `version` and at least one of `title`, `visibility` (`DRAFT` or `PUBLISHED`), or an entire replacement material `payload`. Omitted fields stay unchanged. Explicit nulls and unknown fields are invalid. Edits to published items go live immediately. Hiding a module preserves the publication state of its children. Item versions start at zero and advance independently on each accepted edit.
+
+```json
+{"id":"019b32bc-6db4-7000-8000-000000000002","version":0,"visibility":"PUBLISHED"}
+```
+
+**Reordering.** PATCH the parent collection with the token from GET and every sibling ID exactly once, including drafts. The response contains the new order and token. The server validates scope, locks the parent and applies both position updates in one transaction. Reordering leaves item versions unchanged. Refresh the hierarchy after creating or deleting an item to get the current token.
+
+```json
+{"ordered_ids":["019b32bc-6db4-7000-8000-000000000003","019b32bc-6db4-7000-8000-000000000002"],"order_token":"<current order_token>"}
+```
+
+**Private files.** Only the uploader may attach a new, unexpired `CLEAN` course resource belonging to this course. Co-instructors can maintain and publish a verified existing attachment. Students lose access as soon as the asset becomes ineligible. Deleting a material leaves its asset intact. A file ID grants no download access. The [file pipeline](https://github.com/thomastran117x/School/issues/90) owns uploads, scan verdicts and authorized downloads. These routes never accept a client-supplied verdict or storage key.
+
+**Failures.** Malformed requests return `400`, missing authentication or closed accounts `401`, unauthorized edits `403`, and hidden, missing or mismatched targets `404`. Invalid fields or permutations return `422`. A `409` reports `stale_version`, `stale_order`, `course_archived`, `module_not_empty` or `file_unavailable`. Reload after a stale conflict. Remove materials before deleting their module. A database failure returns `503`.
+
 ### Authorization
 
 Every protected route authorizes through a shared extractor in `crates/api/src/features/auth/guard.rs`. No handler parses tokens itself. User ids and roles are never taken from a request body, query or path: they come from the verified access token or from MySQL.
@@ -566,7 +612,7 @@ async fn publish_course(account: ActiveAccount, …) -> Result<…, AppError> {
 
 #### Course-scoped authorization
 
-Routes inside a course (content, assignments, files, grades) take the `CourseAccess` extractor from `features/courses/access.rs`. It needs a `{course_id}` path segment. It runs `ActiveAccount`, then reads the course and the caller's membership from MySQL in one query. The course role never comes from the request or the access token.
+Routes with a course ID use the `CourseAccess` extractor from `features/courses/access.rs`. It needs a `{course_id}` path segment. It runs `ActiveAccount`, then reads the course and the caller's membership from MySQL in one query. The course role never comes from the request or the access token.
 
 | Caller | Draft course | Published or archived course | `require_manager` |
 | --- | --- | --- | --- |
@@ -577,7 +623,7 @@ Routes inside a course (content, assignments, files, grades) take the `CourseAcc
 
 ```rust
 async fn create_module(access: CourseAccess, …) -> Result<…, AppError> {
-    access.require_manager()?;   // course instructor, or an audited administrator
+    if access.require_member()? != CourseRole::Instructor { return Err(AppError::Forbidden); }
     access.require_writable()?;  // 409 course_archived
     …
 }
@@ -758,11 +804,13 @@ Migration `000011_create_course_content` adds three tables. Each row has a UUIDv
 
 **Ordering.** Positions start at zero, may have gaps and are unique per parent, including drafts. Each ordered table also indexes its parent ID, visibility and position. The feed index covers `(course_id, visibility, published_at, id)`.
 
-**Payloads.** `TEXT` uses `body` (nonblank, up to 10,000 characters, also the announcement limit). `LINK` uses `link_url` (absolute HTTP or HTTPS, up to 2,048 characters). Rust parses and normalizes the URL before storage. `FILE` uses an opaque binary UUID in `file_id`. All other payload columns must be NULL. A file reference is a draft placeholder only. Rust and MySQL block publication until a forward migration can link it to an authorized, clean file asset ([#107](https://github.com/thomastran117x/School/issues/107)). It grants no download rights.
+**Payloads.** `TEXT` uses `body` (nonblank, up to 10,000 characters, also the announcement limit). `LINK` uses `link_url` (absolute HTTP or HTTPS, up to 2,048 characters). Rust parses and normalizes the URL before storage. `FILE` uses an opaque binary UUID in `file_id`. All other payload columns must be NULL. Migration `000012_course_material_assets` adds independent item versions and the course-resource portion of [#107](https://github.com/thomastran117x/School/issues/107). Apply it explicitly before deploying the content API. Two restrictive foreign keys use `file_course_id` to bind the material's module and private asset to the same course. Legacy placeholder UUIDs remain unbound drafts until explicitly replaced with a verified reference. A rollback demotes file materials to drafts and drops asset metadata and item versions. Back up the database before rollback.
+
+The `file_assets` registry records the uploader, course, purpose, unique private object key, display name, size, detected MIME type, SHA-256 digest, expiry and timestamps. The trusted pipeline owns status values `INITIATED`, `UPLOADED`, `SCANNING`, `CLEAN`, `REJECTED` and `DELETED`. Only `CLEAN` assets with verified metadata and purpose `COURSE_MATERIAL` are eligible. The application checks eligibility during attachment, publication and student reads. Integration tests seed metadata directly in the disposable database.
 
 **Visibility.** Reads take [course access](#course-scoped-authorization) and recheck the account and applicable membership or administrator role in the same query as the content. Instructors and audited administrators can review drafts. Students see only published modules and independently published materials inside them. A published module with no visible materials remains in the list. Draft announcements have no publication time. Published announcements require a UTC publication time and appear to students only once that time arrives. Archived courses retain released history. Archiving a course that was never published exposes no content to students.
 
-**Retention.** All four foreign keys restrict deletes and ID changes. Move or remove materials explicitly before deleting a module. An author leaving the course or being anonymized leaves their posts intact. Authoring APIs must check instructor or audited manager authority and course writability when writing. These tables have no cascading path to submitted work or file assets. Rolling back this migration drops the three content tables and their data.
+**Retention.** All content and asset foreign keys restrict deletes and ID changes. Remove materials explicitly before deleting a module. An author leaving the course or being anonymized leaves their posts intact. Module and material writes recheck the account, course instructor membership, parent scope and course writability inside the transaction. These tables have no cascading path to submitted work or file assets. Rolling back migration `000011` drops the three content tables and their data.
 
 ### Course join code schema
 
